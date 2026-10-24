@@ -1,0 +1,9 @@
+[project]
+name = "semantic-scholar-dashboard"
+version = "0.1.0"
+description = "Local Semantic Scholar literature dashboard and API checks"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.uv]
+package = false

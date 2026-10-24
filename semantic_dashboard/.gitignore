@@ -1,0 +1,8 @@
+data/*
+!data/.gitkeep
+__pycache__/
+.env
+.venv/
+.uv-tools/
+.uv-cache/
+.python/
