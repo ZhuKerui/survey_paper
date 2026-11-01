@@ -13,6 +13,7 @@ import sys
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from s2_rate_limit import LIMITER, retry_after_seconds
 
 
 def main():
@@ -35,9 +36,16 @@ def main():
         headers['x-api-key'] = key
     request = Request(url, headers=headers)
     try:
-        with urlopen(request, timeout=args.timeout) as response:
-            data = json.load(response)
-            print(f'HTTP {response.status} — API 请求成功')
+        with LIMITER.request() as slot:
+            try:
+                with urlopen(request, timeout=args.timeout) as response:
+                    data = json.load(response)
+                    print(f'HTTP {response.status} — API 请求成功')
+            except HTTPError as exc:
+                if exc.code in (429, 503):
+                    delay = retry_after_seconds(exc.headers.get('Retry-After') if exc.headers else None)
+                    slot.defer(delay if delay is not None else 2)
+                raise
         print(f'匹配总数: {data.get("total", "未知")}')
         papers = data.get('data', [])
         if not papers:
