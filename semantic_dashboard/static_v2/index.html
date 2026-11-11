@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Paper Atlas v2 · 文献工作台</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body>
+<aside><a class="brand" href="#top">◈ Paper Atlas <span>v2</span></a><p>你的文献研究工作台</p><nav><a href="#import-module">01　导入论文</a><a href="#discover-module">02　搜索引用</a><a href="#filter-module">03　AI 筛选</a><a href="#export-module">04　导出筛选结果</a></nav><div id="config" class="config">正在读取配置…</div></aside>
+<main id="top">
+  <header><div class="eyebrow">LIBRARY / RESEARCH</div><button id="open-history" class="secondary">筛选历史</button></header>
+  <section class="intro"><div><h1>从论文出发，连接你的研究。</h1><p>导入的论文默认通过。沿引用发现新论文，再让研究问题帮助你筛选。</p></div><div class="workspace-controls"><label>工作区<select id="workspace-select" aria-label="工作区"></select></label><label>新工作区<input id="workspace-name" placeholder="例如：Web Agent 记忆" maxlength="255"></label><button id="new-workspace" class="secondary">创建工作区</button></div></section>
+  <div id="notice" class="notice" role="status" aria-live="polite"></div>
+  <div class="summary"><div><strong id="imported-count">0</strong><span>用户导入 · 默认通过</span></div><div><strong id="discovered-count">0</strong><span>引用发现的新论文</span></div><div><strong id="passed-count">0</strong><span>将被导出的论文</span></div></div>
+  <details class="settings"><summary>查询设置与缓存</summary><div class="settings-row"><form id="settings-form"><label>请求后等待（秒）<input id="s2-interval" type="number" min="1" step="any" value="1.1" required></label><button id="save-settings" class="secondary">保存</button></form><button id="clear-cache" class="secondary">清除 v2 查询缓存</button></div><small>每次 Semantic Scholar 请求结束后等待，默认 1.1 秒。清除缓存保留工作区和筛选历史；下次搜索引用或导出时会重新查询。</small><div id="settings-status" role="status"></div></details>
+
+  <section id="import-module" class="module">
+    <div class="module-heading"><span class="step">01</span><div><h2>导入论文</h2><p>只需论文标题。已有 paperId 时优先按 ID 补齐；数据源未提供的字段会明确标注。</p></div></div>
+    <div class="import-grid"><form id="single-form"><label>论文标题<input id="paper-title" placeholder="例如：Attention Is All You Need" maxlength="2000" required></label><details><summary>已有论文信息（可选）</summary><div class="optional-fields"><label>简称<input id="paper-label"></label><label>paperId<input id="paper-id" placeholder="Semantic Scholar ID / DOI:… / ARXIV:…"></label><label>论文链接<input id="paper-url" type="url"></label><label>被引量<input id="paper-citation" type="number" min="0" step="1"></label><label>发表 / 修订日期<input id="paper-date" type="date"></label><label class="wide">摘要<textarea id="paper-abstract" rows="3"></textarea></label></div></details><button id="import-single">导入这篇论文 ↗</button></form>
+      <form id="csv-form" class="csv-box"><h3>批量导入 CSV</h3><p>兼容本工具导出的 papers.csv，也支持只有标题列的清单。</p><label>选择论文清单<input id="csv-file" type="file" accept=".csv,text/csv,.tsv,text/tab-separated-values" required></label><small>最多 1000 行、5 MB；支持 UTF-8、UTF-16、GB18030。其它列均可省略，导入的 relevance 不改变默认 100% 相关率。</small><button id="import-csv" class="secondary">导入 CSV ↗</button></form></div>
+    <div id="import-task" class="task" hidden></div><div id="pending-imports"></div><div id="import-list"></div>
+  </section>
+
+  <section id="discover-module" class="module">
+    <div class="module-heading"><span class="step">02</span><div><h2>搜索引用</h2><p>补齐每篇导入论文的参考文献和引用本文，收集、去重新论文及其元数据。</p></div></div>
+    <div class="action-row"><button id="discover">搜索 / 继续补全双向引用 ↗</button><small>先搜索引用并收集新论文信息，再仅补查缺失的元数据。新增论文暂不继续扩展引用；结束后展示补查效果。</small></div>
+    <div id="discover-task" class="task" hidden></div><div id="coverage"></div>
+  </section>
+
+  <section id="filter-module" class="module filter-module">
+    <div class="module-heading"><span class="step">03</span><div><div class="eyebrow">AI RELEVANCE FILTER</div><h2>让研究问题引导筛选</h2><p>AI 只判断引用发现的新论文；用户导入的论文始终通过，相关率为 100%。</p></div></div>
+    <form id="filter-form"><label>研究问题<textarea id="filter-query" rows="3" placeholder="例如：研究为 GUI 或 Web agents 设计的长期记忆机制" maxlength="20000" required></textarea></label><div class="filter-options">
+      <label>模型<input id="model" value="gpt-6-luna" list="models" required><datalist id="models"></datalist></label><button id="refresh-models" type="button" class="secondary">刷新模型</button>
+      <label>Thinking effort<select id="effort"><option value="default">模型默认</option><option>none</option><option>minimal</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select></label>
+      <label>并行论文数<input id="concurrency" type="number" min="1" max="16" step="1" value="1" required></label><label>每篇判定次数<input id="judgments" type="number" min="1" max="16" step="1" value="1" required></label>
+      <label>来源论文<select id="filter-source"><option value="">全部导入论文</option></select></label><label>新增论文范围<select id="filter-direction"><option value="all">两个引用方向</option><option value="references">仅参考文献</option><option value="citations">仅引用本文</option></select></label><button id="filter">开始筛选 ↗</button>
+    </div><small>每篇 1–16 次并行判定，任一次判为相关即可通过。相关率按有效判定计算，失败单独显示。所有任务合计最多同时 16 个 AI 请求；调用产生 API 费用。人工调整名单保留原 AI 相关率。</small></form>
+    <div id="filter-task" class="task" hidden></div>
+    <div class="library-heading"><div id="result-tabs" class="tabs" role="group" aria-label="论文列表"><button data-list="passed" class="selected">通过 <b id="tab-passed">0</b></button><button data-list="rejected">不通过 <b id="tab-rejected">0</b></button><button data-list="pending">待筛选 <b id="tab-pending">0</b></button><button data-list="failed">判断失败 <b id="tab-failed">0</b></button><button data-list="imported">用户导入 <b id="tab-imported">0</b></button></div><input id="title-search" aria-label="在论文中查找标题" placeholder="在当前列表中查找标题…"></div>
+    <div id="library-info" class="meta"></div><div id="papers"></div><button id="show-more" class="secondary" hidden>显示更多</button>
+  </section>
+
+  <section id="export-module" class="module">
+    <div class="module-heading"><span class="step">04</span><div><h2>导出筛选结果</h2><p>导出用户导入论文及通过名单，包含人工移入通过的论文。即使尚未搜索引用或运行 AI，也能直接导出。</p></div></div>
+    <div class="action-row"><button id="export">补全引用图并导出 ZIP ↓</button><a id="download-export" class="button secondary" hidden>下载上次导出</a><strong id="export-count">0 篇论文</strong></div>
+    <label class="export-option"><input id="strict-pagination" type="checkbox">严格分页补全（较慢）</label><small>默认使用批量返回的双向关系，null、总数未知或计数差异会提示可能缺边，不自动逐篇补查。勾选后，对完整性不确定的列表逐篇分页验证；仍可能遇到数据源未提供关系。</small>
+    <p class="export-schema"><code>papers.csv</code>：简称、论文标题、论文链接、paperId、abstract、citation number、date、relevance。<br><code>citations.csv</code>：source、target，使用 paperId，表示 source 引用 target。</p><small>导出前批量补齐入选论文的双向引用；只保留两端均在导出清单中的边。无 paperId 或出版方未提供的引用会明确报告。HTTP 错误或取消时不生成文件。</small>
+    <div id="export-task" class="task" hidden></div>
+  </section>
+  <section id="history-panel" class="module" hidden><div class="section-heading"><h2>本工作区的 AI 筛选历史</h2><button id="close-history" class="secondary">关闭</button></div><div id="history-list"></div></section>
+  <footer>Paper Atlas v2 · 数据来自 Semantic Scholar · 论文日期缺失时留空</footer>
+</main>
+<dialog id="metadata-dialog"><form id="metadata-form"><div class="section-heading"><h2>补充论文信息</h2><button id="close-metadata" type="button" class="secondary">关闭</button></div><p id="metadata-paper-id" class="meta"></p><label>简称<input id="edit-label"></label><label>论文标题<input id="edit-title" required></label><label>论文链接<input id="edit-url" type="url"></label><div class="optional-fields"><label>被引量<input id="edit-citation" type="number" min="0" step="1"></label><label>发表 / 修订日期<input id="edit-date" type="date"></label></div><label>摘要<textarea id="edit-abstract" rows="6"></textarea></label><button id="save-metadata">保存论文信息</button></form></dialog>
+</body></html>
