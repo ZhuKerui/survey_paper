@@ -1,0 +1,824 @@
+"""Import, discovery, metadata prefiltering, AI scoring and export per workspace."""
+import copy
+import os
+from pathlib import Path
+import re
+import threading
+import time
+import uuid
+
+from .api import APIClient, Cancelled, EFFORTS, UpstreamError
+from .paper import Paper
+from .papers import (export_bundle, export_filters, prefilter_filters, prefilter_groups, without_author_filter, identifier_from_url,
+                     input_paper, internal_edges, parse_csv, title_key)
+
+
+class TaskContext:
+    def __init__(self, service, task, cancel):
+        self.service, self.task, self.cancel = service, task, cancel
+
+    def check(self):
+        if self.cancel.is_set():
+            raise Cancelled('任务已取消，已完成的数据会保留。')
+
+    def wait(self, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if self.cancel.wait(min(1, deadline-time.monotonic())):
+                self.check()
+        self.check()
+
+    def status(self, text, **changes):
+        with self.service.lock:
+            self.task['message'] = text
+            self.task['progress'].update(changes, updated=time.time())
+            self.service.store.save_task(self.task)
+
+    def plan(self, total, unit='篇'):
+        self.status(self.task.get('message', ''), total=total, unit=unit)
+
+    def step(self, count=1):
+        with self.service.lock:
+            progress = self.task['progress']
+            progress['done'] += count
+            progress['total'] = max(progress['total'], progress['done'])
+            progress['updated'] = time.time()
+            self.service.store.save_task(self.task)
+
+    def warning(self, paper_id, message, kind='metadata'):
+        entry = {'paperId':paper_id, 'kind':kind, 'message':message}
+        with self.service.lock:
+            if entry not in self.task['warnings']:
+                self.task['warnings'].append(entry)
+                self.service.store.save_task(self.task)
+
+
+class Service:
+    def __init__(self, store, client=None, export_dir=None):
+        self.store, self.client = store, client or APIClient(store)
+        self.export_dir = Path(export_dir or store.path.parent / 'exports_v2')
+        self.lock = threading.RLock()
+        self.active = {}
+        self.requests = threading.BoundedSemaphore(16)
+        self.store.interrupt_tasks()
+
+    def _idle(self, workspace_id):
+        if workspace_id in self.active:
+            raise ValueError('该工作区已有任务正在运行，请等待或取消后继续。')
+
+    def delete_workspace(self, workspace_id):
+        with self.lock:
+            self._idle(workspace_id)
+            tasks = self.store.delete_workspace(workspace_id)
+            warnings = []
+            for task in tasks:
+                if task['kind'] != 'export':
+                    continue
+                try:
+                    target = self.export_path(task['id'])
+                    for path in (target, target.with_suffix('.part')):
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            warnings.append(f'导出文件未能删除：{path}')
+                except ValueError:
+                    warnings.append(f'无效的导出任务 ID，未清理对应文件：{task["id"]}')
+        return {'ok':True, 'workspaceId':workspace_id, 'warnings':warnings}
+
+    @staticmethod
+    def _ready(workspace):
+        if not workspace['importedIds']:
+            raise ValueError('请先导入至少一篇论文。')
+        if any(row['status'] not in ('resolved', 'ignored') for row in workspace['imports']):
+            raise ValueError('仍有未匹配的导入行，请先确认候选、继续导入或移除待匹配行。')
+
+    def candidates(self, workspace, params):
+        source = params.get('sourceId', '')
+        kind = params.get('direction', 'all')
+        if source and source not in workspace['importedIds']:
+            raise ValueError('筛选来源必须是已导入论文。')
+        if kind not in ('all', 'references', 'citations'):
+            raise ValueError('无效的筛选方向。')
+        criteria = prefilter_filters(workspace.get('prefilter', {}))
+        return [p for p in workspace['papers'].values() if p.matches_prefilter(criteria) and
+                (criteria.get('includeImported', False) if p.imported else any(
+            (not source or item['paperId'] == source) and (kind == 'all' or item['kind'] == kind)
+            for item in p.sources))]
+
+    def save_prefilter(self, workspace_id, params):
+        criteria = prefilter_filters(params)
+        with self.lock:
+            self._idle(workspace_id)
+            def apply(workspace):
+                previous = workspace.get('prefilter', {})
+                if set(params) == {'includeImported'}:
+                    workspace['prefilter'] = {**previous, 'includeImported':criteria['includeImported']}
+                else:
+                    scope = {key:previous[key] for key in ('includeImported',) if key in previous}
+                    workspace['prefilter'] = {**scope, **criteria}
+            self.store.mutate_workspace(workspace_id, apply)
+        return self.store.get_workspace(workspace_id)
+
+    def start(self, workspace_id, kind, params=None, background=True):
+        params = copy.deepcopy(params or {})
+        export_papers = None
+        if kind not in ('import', 'discover', 'filter', 'export'):
+            raise ValueError('无效的模块。')
+        with self.lock:
+            self._idle(workspace_id)
+            workspace = self.store.get_workspace(workspace_id)
+            if kind == 'import':
+                if 'rowIds' in params:
+                    ids = params['rowIds']
+                    allowed = {r['id'] for r in workspace['imports'] if r['status'] not in ('resolved', 'ignored')}
+                    if not isinstance(ids, list) or not ids or any(not isinstance(item, str) or item not in allowed for item in ids):
+                        raise ValueError('请选择本工作区尚未匹配的导入行。')
+                    params = {'rowIds':list(dict.fromkeys(ids))}
+                else:
+                    rows = parse_csv(params['csv']) if 'csv' in params else [input_paper(p) for p in params.get('papers', [])]
+                    if not 0 < len(rows) <= 1000:
+                        raise ValueError('一次需要导入 1–1000 篇论文。')
+                    entries = [{'id':uuid.uuid4().hex, 'input':row, 'status':'pending', 'paperId':None,
+                                'candidates':[], 'error':''} for row in rows]
+                    self.store.mutate_workspace(workspace_id, lambda w:w['imports'].extend(entries))
+                    params = {'rowIds':[row['id'] for row in entries]}
+            else:
+                self._ready(workspace)
+                if kind == 'discover':
+                    params = {}
+                if kind == 'filter':
+                    self._validate_filter(params)
+                    candidates = self.candidates(workspace, params)
+                    if not candidates:
+                        raise ValueError('当前范围内没有通过预筛选的论文；请调整条件、来源范围或“包括导入 paper”选项。')
+                    params['paperIds'] = [p.paper_id for p in candidates]
+                    params['prefilter'] = prefilter_filters(workspace.get('prefilter', {}))
+                if kind == 'export':
+                    strict = params.get('strictPagination', False)
+                    refresh = params.get('refreshMetadata', False)
+                    if type(strict) is not bool:
+                        raise ValueError('严格分页补全必须是布尔值。')
+                    if type(refresh) is not bool:
+                        raise ValueError('刷新后导出必须是布尔值。')
+                    saved = workspace.get('prefilter', {})
+                    # Explicit legacy metadata criteria replace grouped criteria;
+                    # requests with only export options inherit all saved groups.
+                    if 'groups' not in params and any(key in params for key in prefilter_filters({})):
+                        saved = {key:value for key,value in saved.items() if key != 'groups'}
+                    if 'includeImported' in params and type(params['includeImported']) is not bool:
+                        raise ValueError('包括导入 paper 必须是布尔值。')
+                    filters = export_filters({**saved, **params, 'includeImported':saved.get('includeImported', False)})
+                    # Author metrics are resolved inside the resumable task. Unknown
+                    # authors must not disappear before we have a chance to query them.
+                    initial_filters = without_author_filter(filters)
+                    export_papers = [p for p in workspace['papers'].values() if
+                                     (p.matches_export_score(filters) if refresh else p.matches_export(initial_filters))]
+                    params = {'paperIds':[p.paper_id for p in export_papers],
+                              'strictPagination':strict, 'refreshMetadata':refresh, **filters}
+            task = {'id':uuid.uuid4().hex, 'workspaceId':workspace_id, 'kind':kind, 'params':params,
+                    'created':time.time(), 'status':'running', 'message':'正在准备…', 'error':'', 'warnings':[],
+                    'progress':{'started':time.time(), 'updated':time.time(), 'done':0, 'total':0, 'unit':'篇'}}
+            if export_papers is None:
+                self.store.create_task(task)
+            else:
+                self.store.create_task(task, export_papers=export_papers)
+            if kind == 'filter':
+                for paper_id in params['paperIds']:
+                    self.store.edit_paper(workspace_id, paper_id, lambda p:p.set_assessment(None))
+                self.store.mutate_workspace(workspace_id, lambda w:w.update(activeFilter=task['id']))
+            runtime = {'task':task, 'cancel':threading.Event()}
+            self.active[workspace_id] = runtime
+            if background:
+                thread = threading.Thread(target=self._run, args=(runtime,), daemon=True)
+                runtime['thread'] = thread
+                thread.start()
+        if not background:
+            self._run(runtime)
+        return self.store.get_task(task['id'], include_results=False)
+
+    @staticmethod
+    def _validate_filter(params):
+        query, model = params.get('query'), params.get('model')
+        if not isinstance(query, str) or not query.strip() or len(query) > 20000 or not isinstance(model, str) or not model.strip():
+            raise ValueError('请填写筛选要求和模型。')
+        if not os.getenv('OPENAI_API_KEY', '').strip():
+            raise ValueError('服务器未配置 OPENAI_API_KEY。')
+        if params.get('effort', 'default') not in EFFORTS:
+            raise ValueError('无效的 Thinking effort。')
+        for key in ('concurrency', 'judgmentsPerPaper'):
+            value = params.get(key, 1)
+            if type(value) is not int or not 1 <= value <= 16:
+                raise ValueError(f'{key} 必须是 1–16 的整数。')
+
+    def _run(self, runtime):
+        task = runtime['task']
+        ctx = TaskContext(self, task, runtime['cancel'])
+        try:
+            status = getattr(self, '_run_' + task['kind'])(ctx)
+            task['status'] = 'cancelled' if ctx.cancel.is_set() else status or 'completed'
+        except Cancelled:
+            task.update(status='cancelled', message='已取消，已完成的数据保留。')
+        except Exception as exc:
+            task.update(status='failed', error=str(exc), message=str(exc))
+        finally:
+            with self.lock:
+                task['progress'].update(finished=time.time(), updated=time.time(), retryUntil=0)
+                self.store.save_task(task)
+                self.active.pop(task['workspaceId'], None)
+                self.store.mutate_workspace(task['workspaceId'], lambda workspace:None)
+                if task['kind'] == 'export' and task['status'] != 'completed':
+                    self.export_path(task['id']).unlink(missing_ok=True)
+                    self.export_path(task['id']).with_suffix('.part').unlink(missing_ok=True)
+
+    def cancel(self, task_id):
+        with self.lock:
+            task = self.store.get_task(task_id, include_results=False)
+            runtime = self.active.get(task['workspaceId'])
+            if not runtime or runtime['task']['id'] != task_id:
+                raise ValueError('该任务未在运行。')
+            runtime['cancel'].set()
+            runtime['task']['status'] = 'cancelling'
+            runtime['task']['message'] = '正在取消，等待已发出的请求结束…'
+            self.store.save_task(runtime['task'])
+        return {'ok':True}
+
+    def resume(self, task_id, background=True):
+        with self.lock:
+            task = self.store.get_task(task_id, include_results=False)
+            self._idle(task['workspaceId'])
+            if task['status'] not in ('failed', 'cancelled', 'interrupted', 'partial'):
+                raise ValueError('此任务无需继续。')
+            if task['kind'] == 'filter':
+                self._validate_filter(task['params'])
+                if 'prefilter' not in task['params']:
+                    workspace = self.store.get_workspace(task['workspaceId'])
+                    allowed = {paper.paper_id for paper in self.candidates(workspace, task['params'])}
+                    selected = [pid for pid in task['params']['paperIds'] if pid in allowed]
+                    if not selected:
+                        raise ValueError('当前预筛选条件下没有需要继续 AI 筛选的论文。')
+                    task['params'].update(paperIds=selected, prefilter=prefilter_filters(workspace.get('prefilter', {})))
+            task.update(status='running', error='', message='正在从已保存的数据继续…')
+            task['progress'] = {'started':time.time(), 'updated':time.time(), 'done':0, 'total':0, 'unit':'篇'}
+            self.store.save_task(task)
+            runtime = {'task':task, 'cancel':threading.Event()}
+            self.active[task['workspaceId']] = runtime
+            if background:
+                thread = threading.Thread(target=self._run, args=(runtime,), daemon=True)
+                runtime['thread'] = thread
+                thread.start()
+        if not background:
+            self._run(runtime)
+        return self.store.get_task(task_id, include_results=False)
+
+    def _import_row(self, workspace_id, row_id, **changes):
+        def edit(workspace):
+            row = next(r for r in workspace['imports'] if r['id'] == row_id)
+            row.update(changes)
+        self.store.mutate_workspace(workspace_id, edit)
+
+    def _commit_import(self, workspace_id, row, record):
+        with self.store.lock:
+            old = self.store.get_paper(workspace_id, record['paperId'])
+            paper = Paper.from_sources(record, row['input'], old, imported=True)
+            paper.provided = {**(old or {}).get('provided', {}), **row['input']}
+            self.store.save_papers(workspace_id, [paper])
+            def edit(workspace):
+                if paper.paper_id not in workspace['importedIds']:
+                    workspace['importedIds'].append(paper.paper_id)
+                entry = next(r for r in workspace['imports'] if r['id'] == row['id'])
+                entry.update(status='enriching', paperId=paper.paper_id, candidates=[],
+                             error='正在查询首位、末位作者累计被引次数。')
+            self.store.mutate_workspace(workspace_id, edit)
+        return paper
+
+    def _complete_import_enrichment(self, workspace_id, rows, ctx=None):
+        """Finish imported rows after endpoint author metrics have been queried."""
+        by_paper = {}
+        for row in rows:
+            by_paper.setdefault(row['paperId'], []).append(row)
+
+        def finish(pid):
+            for row in by_paper[pid]:
+                self._import_row(workspace_id, row['id'], status='resolved', error='')
+                if ctx:
+                    ctx.step()
+
+        self._enrich_papers(workspace_id, by_paper, ctx, finish)
+
+    def _enrich_papers(self, workspace_id, paper_ids, ctx=None, on_complete=None):
+        """Collect current endpoint author metrics for the stored paper identities."""
+        papers = {pid:self.store.get_paper(workspace_id, pid) for pid in dict.fromkeys(paper_ids)}
+        by_author, remaining = {}, {}
+        for pid,paper in papers.items():
+            paper.set_authors(paper.authors)
+            remaining[pid] = set()
+            for key in ('firstAuthor', 'lastAuthor'):
+                author_id = (paper.get(key) or {}).get('authorId')
+                if author_id:
+                    by_author.setdefault(author_id, set()).add(pid)
+                    remaining[pid].add(author_id)
+            self.store.save_papers(workspace_id, [paper])
+
+        def finish(pid):
+            if ctx:
+                ctx.check()
+                for key, label in (('firstAuthor', '首位'), ('lastAuthor', '末位')):
+                    if (papers[pid].get(key) or {}).get('citationCount') is None:
+                        ctx.warning(pid, f'{label}作者、authorId 或累计被引次数未知。', key)
+            if on_complete:
+                on_complete(pid)
+
+        for pid,ids in remaining.items():
+            if not ids:
+                finish(pid)
+
+        def save_metrics(author_id, record):
+            if ctx:
+                ctx.check()
+            for pid in by_author[author_id]:
+                paper = papers[pid]
+                if (paper.first_author or {}).get('authorId') == author_id:
+                    paper.set_first_author_metrics(record)
+                else:
+                    paper.set_last_author_metrics(record)
+                self.store.save_papers(workspace_id, [paper])
+                remaining[pid].discard(author_id)
+                if not remaining[pid]:
+                    finish(pid)
+        self.client.author_metrics(list(by_author), ctx, save_metrics)
+        return papers
+
+    def _run_import(self, ctx):
+        workspace_id = ctx.task['workspaceId']
+        workspace = self.store.get_workspace(workspace_id, include_papers=False)
+        rows = [r for r in workspace['imports'] if r['id'] in ctx.task['params']['rowIds'] and r['status'] not in ('resolved', 'ignored')]
+        ctx.plan(len(rows))
+        rows = [r for r in rows if r['status'] != 'enriching']
+        identifiers, supplied_records = {}, {}
+        for row in rows:
+            supplied = row['input']
+            identifier = supplied.get('paperId') or identifier_from_url(supplied.get('url'))
+            if identifier:
+                identifiers[row['id']] = identifier
+            if re.fullmatch(r'[a-fA-F0-9]{40}', supplied.get('paperId', '')) and all(
+                    supplied.get(key) is not None and supplied.get(key) != ''
+                    for key in ('abstract', 'citationCount', 'date')):
+                supplied_records[row['id']] = supplied
+        completed = set()
+        def commit(row, record):
+            ctx.check()
+            if row['id'] in supplied_records:
+                record = {**record, 'title':row['input']['title']}
+            paper = self._commit_import(workspace_id, row, record)
+            if paper.metadata_missing:
+                ctx.warning(paper.paper_id, '数据源未提供部分字段：' + '、'.join(paper.metadata_missing))
+            completed.add(row['id'])
+        def collected(identifier, record):
+            for row in rows:
+                if identifiers.get(row['id']) == identifier:
+                    metadata = record or supplied_records.get(row['id'])
+                    if metadata:
+                        commit(row, metadata)
+        # Persist metadata batches so author lookup can resume without refetching them.
+        fetched = self.client.metadata(list(identifiers.values()), ctx, collected) if identifiers else {}
+        for row in rows:
+            if row['id'] in completed:
+                continue
+            ctx.check()
+            ctx.status('正在导入 · ' + row['input']['title'])
+            record = fetched.get(identifiers.get(row['id']))
+            if not record:
+                candidates = self.client.search_title(row['input']['title'], ctx)
+                exact = [p for p in candidates if title_key(p.get('title') or '') == title_key(row['input']['title'])]
+                if len(exact) == 1:
+                    record = exact[0]
+                else:
+                    normalized = [Paper.from_sources(p) for p in candidates]
+                    self._import_row(workspace_id, row['id'], status='review' if candidates else 'not_found', candidates=normalized,
+                                     error='请选择正确的论文匹配。' if candidates else '未找到论文，可补充 paperId 后重试。')
+                    ctx.step()
+                    continue
+            commit(row, record)
+        staged = [r for r in self.store.get_workspace(workspace_id, False)['imports']
+                  if r['id'] in ctx.task['params']['rowIds'] and r['status'] == 'enriching']
+        self._complete_import_enrichment(workspace_id, staged, ctx)
+        unresolved = [r for r in self.store.get_workspace(workspace_id, False)['imports'] if r['status'] not in ('resolved', 'ignored')]
+        ctx.status('导入完成。' if not unresolved else f'导入结束，{len(unresolved)} 行需要确认。')
+        return 'partial' if unresolved else 'completed'
+
+    def resolve_import(self, workspace_id, row_id, paper_id=None, replacement=None, ignore=False):
+        with self.lock:
+            self._idle(workspace_id)
+            workspace = self.store.get_workspace(workspace_id, False)
+            row = next((r for r in workspace['imports'] if r['id'] == row_id), None)
+            if not row or row['status'] in ('resolved', 'ignored'):
+                raise ValueError('找不到待匹配的导入行。')
+            if ignore:
+                self._import_row(workspace_id, row_id, status='ignored', error='已移除待匹配行。')
+            elif replacement is not None:
+                self._import_row(workspace_id, row_id, input=input_paper(replacement), status='pending', candidates=[], error='')
+            else:
+                record = next((p for p in row['candidates'] if p['paperId'] == paper_id), None)
+                if not record:
+                    raise ValueError('请选择此导入行中的有效候选论文。')
+                record = {**record, 'publicationDate':record.get('date')}
+                paper = self._commit_import(workspace_id, row, record)
+                self._complete_import_enrichment(workspace_id, [{'id':row_id, 'paperId':paper.paper_id}])
+        return self.store.get_workspace(workspace_id)
+
+    @staticmethod
+    def _graph_paper(old, data):
+        supplied = {key:old.provided[key] for key in ('label', 'url', 'abstract', 'venue') if old.provided.get(key)}
+        supplied['date'] = old.date or ''
+        paper = old.with_metadata(data['record'], supplied)
+        for kind, graph in data['graphs'].items():
+            paper.set_graph(kind, graph)
+        return paper
+
+    def _merge_graph(self, workspace_id, paper_id, data, ctx):
+        with self.lock:
+            ctx.task['warnings'] = [w for w in ctx.task['warnings']
+                                    if not (w['paperId']==paper_id and w['kind'] in data['graphs'])]
+        old = (self.store.export_paper(ctx.task['id'], paper_id) if ctx.task['kind'] == 'export'
+               else self.store.get_paper(workspace_id, paper_id))
+        paper = self._graph_paper(old, data)
+        if paper.metadata_missing:
+            ctx.warning(paper_id, '数据源未提供部分字段：' + '、'.join(paper.metadata_missing))
+        for kind, graph in data['graphs'].items():
+            for message in graph['warnings']:
+                ctx.warning(paper_id, message, kind)
+        if ctx.task['kind'] == 'export':
+            self.store.save_export_paper(ctx.task['id'], paper)
+            live = self.store.get_paper(workspace_id, paper_id)
+            self.store.save_papers(workspace_id, [self._graph_paper(live, data)])
+        else:
+            self.store.save_papers(workspace_id, [paper])
+        ctx.step()
+
+    def _run_discover(self, ctx):
+        workspace_id = ctx.task['workspaceId']
+        workspace = self.store.get_workspace(workspace_id)
+        self._ready(workspace)
+        seeds = [workspace['papers'][pid] for pid in workspace['importedIds']]
+        ctx.plan(len(seeds))
+        ctx.status('正在搜索双向引用并收集论文信息…')
+        related = {}
+        def collect_graph(paper_id, data):
+            self._merge_graph(workspace_id, paper_id, data, ctx)
+            for graph in data['graphs'].values():
+                for pid, record in graph.get('records', {}).items():
+                    related[pid] = Paper.merge_metadata(related.get(pid), record)
+        try:
+            self.client.graphs(seeds, len(seeds) > 1, ctx, collect_graph, include_metadata=True)
+        finally:
+            # Also retain metadata from completed graph requests after cancellation/failure.
+            workspace = self.store.get_workspace(workspace_id)
+            sources = {}
+            for seed_id in workspace['importedIds']:
+                for kind in ('references', 'citations'):
+                    for pid in workspace['papers'][seed_id][kind] or []:
+                        if pid not in workspace['importedIds']:
+                            sources.setdefault(pid, []).append({'paperId':seed_id, 'kind':kind})
+            additions = []
+            for pid, provenance in sources.items():
+                old = workspace['papers'].get(pid)
+                record = Paper.merge_metadata(old, related.get(pid), {'paperId':pid})
+                paper = Paper.from_sources(record, (old or {}).get('provided'), old)
+                paper.add_sources(provenance)
+                # Newly discovered papers retain references/citations=None: no second hop.
+                workspace['papers'][pid] = paper
+                additions.append(paper)
+                if len(additions) == 50:
+                    self.store.save_papers(workspace_id, additions)
+                    additions.clear()
+            self.store.save_papers(workspace_id, additions)
+
+        missing = sum(bool(workspace['papers'][pid].missing_metadata()) for pid in sources)
+        ctx.task['stats'] = {'discovery':{'discovered':len(sources), 'missingMetadata':missing}}
+        ctx.check()
+        ctx.status('正在查询发现论文首末作者累计被引次数…')
+        completed = 0
+        def enriched(pid):
+            nonlocal completed
+            completed += 1
+            ctx.status(f'正在查询发现论文首末作者累计被引次数 · {completed}/{len(sources)} 篇…')
+        self._enrich_papers(workspace_id, sources, ctx, enriched)
+        ctx.check()
+        ctx.status(f'引用搜索完成，找到 {len(sources)} 篇新增论文，其中 {missing} 篇基础信息存在缺失。')
+
+    @staticmethod
+    def _combine(verdicts, requested):
+        valid = [v for v in verdicts if type(v.get('relevant')) is bool and not v.get('error')]
+        positives = [v for v in valid if v['relevant']]
+        failures = [v for v in verdicts if v.get('error')]
+        chosen = (positives or failures or valid or [{'reason':'已取消，未取得完整判断。'}])[0]
+        return {'relevance':len(positives) / len(valid) if valid else None,
+                'reason':chosen['reason'], 'error':not valid,
+                'votes':{'relevant':len(positives), 'valid':len(valid), 'failed':len(failures)},
+                'candidates':verdicts,
+                'complete':len(valid) == requested}
+
+    def _run_filter(self, ctx):
+        task, workspace_id = ctx.task, ctx.task['workspaceId']
+        params = task['params']
+        include_imported = params.get('prefilter', {}).get('includeImported', False)
+        judgments = params.get('judgmentsPerPaper', 1)
+        old_results = self.store.get_task(task['id'])['results']
+        done_ids = {r['paper'].paper_id for r in old_results
+                    if r['assessment'].get('complete') and not r['assessment'].get('error')
+                    and r['assessment'].get('votes', {}).get('valid', 0) >= judgments}
+        targets = [self.store.get_paper(workspace_id, pid) for pid in params['paperIds'] if pid not in done_ids]
+        targets = [p for p in targets if p and (include_imported if p.imported else p.sources)]
+        ctx.plan(len(targets) * judgments, '次判定')
+        fatal, claim_lock = threading.Event(), threading.Lock()
+        remaining = iter(targets)
+        def guard(function, *args):
+            try:
+                function(*args)
+            except Exception as exc:
+                fatal.set()
+                with self.lock:
+                    task['error'] = task['error'] or str(exc)
+        def judge_paper(paper):
+            acquired = False
+            try:
+                while not acquired:
+                    ctx.check()
+                    acquired = self.requests.acquire(timeout=.2)
+                ctx.check()
+                verdicts = self.client.judge(paper, params['query'], params['model'],
+                                             params.get('effort', 'default'), ctx, n=judgments)
+            except Cancelled:
+                return None
+            except Exception as exc:
+                verdict = {'relevant':None, 'reason':str(exc), 'error':True}
+                if isinstance(exc, UpstreamError):
+                    verdict.update(httpStatus=exc.status, errorCode=exc.code)
+                if isinstance(exc, UpstreamError) and exc.status in (400, 401, 403, 404, 429) or any(
+                    token in str(exc) for token in ('HTTP 400', '未配置 OPENAI')):
+                    fatal.set()
+                    with self.lock:
+                        task['error'] = task['error'] or str(exc)
+                verdicts = [dict(verdict) for _ in range(judgments)]
+            finally:
+                if acquired:
+                    self.requests.release()
+            ctx.step(judgments)
+            return verdicts
+
+        def worker():
+            while not ctx.cancel.is_set() and not fatal.is_set():
+                with claim_lock:
+                    if ctx.cancel.is_set() or fatal.is_set():
+                        return
+                    paper = next(remaining, None)
+                if paper is None:
+                    return
+                verdicts = judge_paper(paper)
+                if verdicts is None:
+                    continue
+                assessment = {**self._combine(verdicts, judgments), 'taskId':task['id'], 'query':params['query'],
+                              'model':params['model'], 'updated':time.time()}
+                if include_imported:
+                    assessment['includeImported'] = True
+                with self.lock:
+                    if task.get('deleted'):
+                        continue
+                    def edit(current):
+                        if not current.imported or include_imported:
+                            current.set_assessment(assessment)
+                    self.store.edit_paper(workspace_id, paper.paper_id, edit)
+                    self.store.save_result(task['id'], paper.paper_id, {'paper':paper, 'assessment':assessment})
+        count = min(params.get('concurrency', 1), len(targets))
+        ctx.status(f'正在评分 {len(targets)} 篇论文 · 每篇一次请求、{judgments} 个候选判定…')
+        workers = [threading.Thread(target=guard, args=(worker,), daemon=True) for _ in range(count)]
+        for thread in workers:
+            thread.start()
+        for thread in workers:
+            thread.join()
+        results = self.store.get_task(task['id'])['results'] if not task.get('deleted') else []
+        failed = sum(not r['assessment'].get('complete') or r['assessment'].get('error', False) for r in results)
+        scored = sum(Paper(assessment=r['assessment']).relevance is not None for r in results)
+        task['stats'] = {'total':len(params['paperIds']), 'finished':len(results), 'failed':failed,
+                         'scored':scored}
+        ctx.status('AI 评分结束，已保存 relevance；导出时按阈值筛选。')
+        return 'failed' if fatal.is_set() or failed and not scored else 'partial' if failed else 'completed'
+
+    def _export_author_info(self, papers, ctx):
+        workspace_id = ctx.task['workspaceId']
+        missing = [p.paper_id for p in papers if p.authors is None]
+        def save_metadata(pid, record):
+            ctx.check()
+            old = self.store.export_paper(ctx.task['id'], pid)
+            # This lookup supplies author identities only; retain other export criteria.
+            paper = old.with_metadata({'paperId':pid, 'authors':(record or {}).get('authors')})
+            self.store.save_export_paper(ctx.task['id'], paper)
+            live = self.store.get_paper(workspace_id, pid)
+            self.store.save_papers(workspace_id, [live.with_metadata({'paperId':pid, 'authors':paper.authors})])
+        self.client.metadata(missing, ctx, save_metadata)
+        papers = [self.store.export_paper(ctx.task['id'], p.paper_id) for p in papers]
+        by_author = {}
+        for paper in papers:
+            author_id = (paper.last_author or {}).get('authorId')
+            if author_id:
+                by_author.setdefault(author_id, []).append(paper)
+        def save_author(author_id, record):
+            ctx.check()
+            for paper in by_author[author_id]:
+                paper.set_last_author_metrics(record)
+                self.store.save_export_paper(ctx.task['id'], paper)
+                live = self.store.get_paper(workspace_id, paper.paper_id)
+                if (live.last_author or {}).get('authorId') == author_id:
+                    live.set_last_author_metrics(record)
+                    self.store.save_papers(workspace_id, [live])
+        self.client.author_metrics(list(by_author), ctx, save_author)
+        for paper in papers:
+            ctx.task['warnings'] = [w for w in ctx.task['warnings']
+                                    if not (w['paperId'] == paper.paper_id and w['kind'] == 'lastAuthor')]
+            if (paper.last_author or {}).get('citationCount') is None:
+                ctx.warning(paper.paper_id, '末位作者、authorId 或累计引用量未知，已按末位作者筛选条件排除。', 'lastAuthor')
+        return papers
+
+    def _resolve_export_authors(self, papers, filters, ctx):
+        groups = prefilter_groups(filters)
+        pending = [p for p in papers if
+                   not (p.imported and filters.get('includeImported') is False) and
+                   not any(group.get('minLastAuthorCitations') is None and p.matches_prefilter(group) for group in groups)
+                   and any(group.get('minLastAuthorCitations') is not None and
+                           p.matches_prefilter(without_author_filter(group)) for group in groups)]
+        resolved = {p.paper_id:p for p in self._export_author_info(pending, ctx)} if pending else {}
+        return [resolved.get(p.paper_id, p) for p in papers], list(resolved.values())
+
+    def _run_export(self, ctx):
+        workspace_id = ctx.task['workspaceId']
+        frozen = self.store.export_snapshot(ctx.task['id'], final=True)
+        if frozen:
+            self._package_export(ctx, frozen)
+            return
+        papers = self.store.export_papers(ctx.task['id'])
+        filters = export_filters(ctx.task['params'])
+        if ctx.task['params']['refreshMetadata']:
+            pending = self.store.export_papers(ctx.task['id'], pending_refresh=True)
+            ctx.plan(len(pending))
+            def refreshed(pid, record):
+                if record and record['paperId'] != pid:
+                    raise ValueError('导出刷新返回的 paperId 与请求不匹配。')
+                old = self.store.export_paper(ctx.task['id'], pid)
+                paper = old.with_metadata(Paper.merge_metadata(old, record), old.provided)
+                self.store.save_export_paper(ctx.task['id'], paper, refreshed=True)
+                live = self.store.get_paper(workspace_id, pid)
+                self.store.save_papers(workspace_id, [live.with_metadata(Paper.merge_metadata(live, record), live.provided)])
+                ctx.step()
+            self.client.metadata([p.paper_id for p in pending], ctx, refreshed)
+            papers = self.store.export_papers(ctx.task['id'])
+            # Refresh the whole scored scope BEFORE metadata criteria can exclude it.
+            papers = [p for p in papers if p.matches_export(without_author_filter(filters))]
+        if any(group.get('minLastAuthorCitations') is not None for group in prefilter_groups(filters)):
+            papers, checked = self._resolve_export_authors(papers, filters, ctx)
+            unknown = sum((p.last_author or {}).get('citationCount') is None for p in checked)
+            passed = sum(p.matches_export(filters) for p in checked)
+            selected = [p for p in papers if p.matches_export(filters)]
+            ctx.task.setdefault('stats', {})['authors'] = {'checkedPapers':len(checked),
+                'unknownPapers':unknown, 'belowMinimumPapers':len(checked)-unknown-passed, 'passedPapers':passed}
+            papers = selected
+        strict = ctx.task['params'].get('strictPagination', False)
+        graph_stats = ctx.task.setdefault('stats', {}).setdefault('graph', {
+            'strict':strict, 'requests':0, 'elapsedSeconds':0, 'checkedPapers':0,
+            'papersWithNewEdges':0, 'newInternalEdges':0, 'skippedDirections':0})
+        ctx.plan(len(papers)+1, '项')
+        # Collect the entire batch graph BEFORE pagination, so cross-paper duplicates
+        # never inflate the measured benefit of later supplemental requests.
+        batch = self.client.graphs(papers, True, ctx,
+            lambda pid,data:self._merge_graph(workspace_id, pid, data, ctx), strict_pagination=False)
+        results = self.store.get_task(ctx.task['id'])['results']
+        baseline = next((r for r in results if r.get('kind')=='graphBaseline'), None)
+        if baseline is None:
+            initial = [self.store.export_paper(ctx.task['id'], p.paper_id) for p in papers]
+            baseline = {'kind':'graphBaseline', 'edges':[list(e) for e in sorted(internal_edges(initial))],
+                        'paperIds':[pid for pid,data in batch.items() if any(not g.get('terminal') for g in data['graphs'].values())]}
+            self.store.save_result(ctx.task['id'], '__batch_graph__', baseline)
+        before = {tuple(e) for e in baseline['edges']}
+        comparisons = {r['paperId']:r for r in results if r.get('kind')=='graphSupplement'}
+        ids = {p.paper_id for p in papers}
+        def update_yield():
+            gains_by_paper = [{tuple(edge) for edge in r['newEdges'] if all(pid in ids for pid in edge)}
+                              for r in comparisons.values()]
+            gains = set().union(*gains_by_paper)
+            graph_stats.update(checkedPapers=len(comparisons), papersWithNewEdges=sum(bool(edges) for edges in gains_by_paper),
+                               newInternalEdges=len(gains))
+        update_yield()
+        graph_stats['skippedDirections'] = sum(not g.get('terminal') for data in batch.values() for g in data['graphs'].values())
+        if strict:
+            pending = [self.store.export_paper(ctx.task['id'], pid) for pid in baseline['paperIds'] if pid not in comparisons]
+            ctx.plan(len(papers)+len(pending)+1, '项')
+            def collect_supplement(pid, data):
+                self._merge_graph(workspace_id, pid, data, ctx)
+                paper = self.store.export_paper(ctx.task['id'], pid)
+                gained = internal_edges([paper], ids)-before
+                result = {'kind':'graphSupplement', 'paperId':pid, 'newEdges':[list(e) for e in sorted(gained)]}
+                self.store.save_result(ctx.task['id'], pid, result)
+                comparisons[pid] = result
+                update_yield()
+                ctx.status(f'严格分页补全 · 已检查 {graph_stats["checkedPapers"]} 篇，新增 {graph_stats["newInternalEdges"]} 条清单内边')
+            self.client.graphs(pending, True, ctx, collect_supplement, strict_pagination=True, metrics=graph_stats)
+            graph_stats['skippedDirections'] = 0
+        ctx.check()
+        selected = [self.store.export_paper(ctx.task['id'], p.paper_id) for p in papers]
+        if any(group.get('minLastAuthorCitations') is not None for group in prefilter_groups(filters)):
+            # Graph metadata may have corrected author order or identity.
+            selected, _ = self._resolve_export_authors(selected, filters, ctx)
+        # Graph collection can update counts/dates; all final files must still match.
+        selected = [p for p in selected if p.matches_export(filters)]
+        ids = {p.paper_id for p in selected}
+        update_yield()
+        inputs = self.store.export_snapshot(ctx.task['id'])
+        selected_ids = {p.paper_id for p in selected}
+        decisions = [{'paperId':p.paper_id, 'selected':p.paper_id in selected_ids,
+                      'reasons':p.export_exclusions(filters),
+                      'values':{'relevance':p.export_relevance(filters), 'citationCount':p.citation_count, 'date':p.date,
+                                'abstractAvailable':bool((p.abstract or '').strip()), 'lastAuthor':p.last_author}}
+                     for p in self.store.export_papers(ctx.task['id'])]
+        stats = {**copy.deepcopy(ctx.task.get('stats', {})), 'papers':len(selected),
+                 'edges':len(internal_edges(selected)), 'warnings':len(ctx.task['warnings']),
+                 'excludedAfterRefresh':len(inputs['papers'])-len(selected)}
+        frozen = self.store.finalize_export(ctx.task['id'], {
+            'formatVersion':1, 'taskId':ctx.task['id'], 'workspaceId':workspace_id,
+            'createdAt':inputs['createdAt'], 'finalizedAt':time.time(), 'params':inputs['params'],
+            'inputPapers':inputs['papers'], 'papers':[{**p.to_dict(), 'relevance':p.export_relevance(filters)} for p in selected],
+            'decisions':decisions, 'warnings':copy.deepcopy(ctx.task['warnings']),
+            'stats':stats})
+        self._package_export(ctx, frozen)
+
+    def _package_export(self, ctx, frozen):
+        selected = [Paper.from_dict(p) for p in frozen['papers']]
+        ctx.task['snapshot'] = {'sha256':frozen['sha256'], 'finalizedAt':frozen['finalizedAt'],
+                                'paperCount':len(selected), 'refreshMetadata':frozen['params']['refreshMetadata']}
+        ctx.task['stats'] = copy.deepcopy(frozen['stats'])
+        ctx.task['warnings'] = copy.deepcopy(frozen['warnings'])
+        bundle, edges = export_bundle(selected, frozen['params'])
+        ctx.status('正在打包 papers.csv、papers_meta.csv、papers_download.json 与 citations.csv…')
+        self.export_dir.mkdir(parents=True, exist_ok=True)
+        target = self.export_path(ctx.task['id'])
+        temporary = target.with_suffix('.part')
+        temporary.write_bytes(bundle)
+        ctx.check()
+        temporary.replace(target)
+        ctx.task['stats'].update(papers=len(selected), edges=edges, warnings=len(ctx.task['warnings']),
+                                 excludedAfterRefresh=len(frozen['inputPapers'])-len(selected))
+        ctx.step()
+        extra = f'冻结范围中，{len(frozen["inputPapers"])-len(selected)} 篇不满足筛选条件。' if len(selected) < len(frozen['inputPapers']) else ''
+        ctx.status(f'已准备 {len(selected)} 篇论文、{edges} 条引用关系，已保存导出快照。'+extra)
+
+    def export_path(self, task_id):
+        if not isinstance(task_id, str) or len(task_id) != 32 or any(c not in '0123456789abcdef' for c in task_id):
+            raise ValueError('无效的任务 ID。')
+        return self.export_dir / (task_id + '.zip')
+
+    def review(self, workspace_id, paper_id, value):
+        # Keep a clear response for older clients without allowing score bypasses.
+        raise ValueError('筛选通过与否由导出时的 relevance threshold 决定，请调整导出阈值。')
+
+    def restore_filter(self, task_id):
+        task = self.store.get_task(task_id)
+        if task['kind'] != 'filter' or task['status'] in ('running', 'cancelling'):
+            raise ValueError('请选择已经结束的筛选历史。')
+        with self.lock:
+            self._idle(task['workspaceId'])
+            for result in task['results']:
+                paper = self.store.get_paper(task['workspaceId'], result['paper'].paper_id)
+                if paper and (not paper.imported or task.get('params', {}).get('prefilter', {}).get('includeImported', False)):
+                    paper.set_assessment(result['assessment'])
+                    self.store.save_papers(task['workspaceId'], [paper])
+            self.store.mutate_workspace(task['workspaceId'], lambda w:w.update(activeFilter=task_id))
+        return self.store.get_workspace(task['workspaceId'])
+
+    def delete_history(self, task_id):
+        with self.lock:
+            task = self.store.get_task(task_id, False)
+            runtime = self.active.get(task['workspaceId'])
+            if runtime and runtime['task']['id'] == task_id:
+                runtime['task']['deleted'] = True
+                runtime['cancel'].set()
+            workspace = self.store.get_workspace(task['workspaceId'])
+            reset = []
+            for paper in workspace['papers'].values():
+                if (paper.assessment or {}).get('taskId') == task_id:
+                    paper.set_assessment(None)
+                    reset.append(paper)
+            self.store.save_papers(task['workspaceId'], reset)
+            if workspace.get('activeFilter') == task_id:
+                self.store.mutate_workspace(task['workspaceId'], lambda w:w.update(activeFilter=None))
+            self.store.delete_task(task_id)
+        return {'ok':True}
+
+    def edit_metadata(self, workspace_id, paper_id, values):
+        with self.lock:
+            self._idle(workspace_id)
+            old = self.store.get_paper(workspace_id, paper_id)
+            if not old:
+                raise ValueError('找不到论文。')
+            supplied = input_paper({**old, **values, 'paperId':paper_id})
+            paper = old.with_metadata(supplied=supplied)
+            paper.provided = {**old.provided, **supplied}
+            self.store.save_papers(workspace_id, [paper])
+        return paper

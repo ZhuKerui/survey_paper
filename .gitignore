@@ -220,3 +220,11 @@ __marimo__/
 
 
 .vscode/
+
+# Dashboard data and local Python runtime
+data/*
+!data/.gitkeep
+.venv/
+.uv-tools/
+.uv-cache/
+.python/
