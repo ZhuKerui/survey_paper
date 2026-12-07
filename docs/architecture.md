@@ -1,0 +1,46 @@
+# 模块结构与职责
+
+[文档目录](README.md) · [实现契约](contracts.md)
+
+Paper Atlas v2 的 HTTP 入口为 `app_v2.py`。后端保持标准库实现，前端保持原生 HTML / CSS / JavaScript，模块按业务职责拆分。
+
+## 目录职责
+
+| 路径 | 职责 |
+| --- | --- |
+| `app_v2.py` | 本地 HTTP 路由、来源检查、响应序列化及入口 |
+| `paper_atlas_v2/paper.py` | `Paper` 模型、字段合并、作者指标、评分和筛选资格 |
+| `paper_atlas_v2/links.py` | 外部链接、PDF 候选推导、去重及下载链接分组 |
+| `paper_atlas_v2/papers.py` | 导入字段与 CSV 解析、标识符提取、旧函数兼容入口 |
+| `paper_atlas_v2/filters.py` | 元数据条件组与导出阈值的类型校验、默认值及规范化 |
+| `paper_atlas_v2/exports.py` | 内部引用边、PDF 文件名及 CSV / JSON / ZIP 格式；不访问网络或数据库 |
+| `paper_atlas_v2/export_files.py` | 任务内 PDF 下载调度、完整文件校验与 ZIP 原子发布 |
+| `paper_atlas_v2/workflow.py` | 五步流程、任务调度、取消/恢复、历史、查验及导出快照冻结 |
+| `paper_atlas_v2/api.py` | Semantic Scholar / OpenAI 请求、批处理、分页、重试及导出 PDF 下载 |
+| `paper_atlas_v2/rate_limit.py` | Semantic Scholar 跨线程/进程限速及冷却 |
+| `paper_atlas_v2/storage.py` | SQLite 论文库、任务、历史、分页断点与导出快照 |
+| `static_v2/` | 页面、共享表格、条件组、主题与交互逻辑 |
+| `static_v2/graph.js` | 查验快照的 Canvas 引用图、布局、缩放/拖动、列表及详情联动 |
+| `tests_v2/` | Python、HTTP、Node 前端及浏览器测试 |
+| `docs/` | 使用说明、模块结构、实现契约、开发测试与历史记录 |
+| `data/` | 本地运行数据，保留 `.gitignore` 的忽略规则 |
+
+## 依赖方向
+
+- `app_v2.py` 处理本地 HTTP 访问、请求和响应，将业务动作交给 `Service`。
+- `workflow.Service` 负责工作区与任务生命周期，通过 `Store` 持久化，通过 `APIClient` 查询上游；条件规范化使用 `filters.py`。
+- `Paper` 和 `links.py` 负责论文自身的合并、判定及本地链接推导，不依赖任务、存储或 HTTP 路由。
+- `exports.py` 使用论文生成文件内容和内部引用边；`ExportFiles` 使用 `Store`、`APIClient` 和任务上下文下载 PDF、校验本任务文件并发布 ZIP，不决定论文入选资格。
+- `storage.py` 直接依赖 `Paper` 与 `filters.py`，不经由 CSV 解析或 ZIP 导出模块获取默认条件。
+
+`papers.py` 继续提供已有模型兼容函数，并重新导出移走的条件函数、表头、CSV / ZIP 工具；已有 `from paper_atlas_v2.papers import ...` 调用可继续使用。新实现直接导入所属模块，避免继续扩充兼容入口的职责。
+
+## 查验与导出边界
+
+1. `Service.start()` 根据服务端已保存条件冻结范围与论文副本。
+2. `inspect` 任务补充元数据、作者和引用关系，最终复核后由 `Store` 保存不可变快照；此时不创建 ZIP 或下载 PDF。
+3. `inspection_graph()` 只读取快照，`static_v2/graph.js` 展示后端提供的真实边。
+4. 关联 `export` 使用选定查验快照的固定名单，由 `ExportFiles.download()` 下载 PDF；服务端冻结本次 PDF 结果后，`ExportFiles.package()` 校验并打包。
+5. 最终快照已存在时继续任务直接进入打包；任务内 PDF 缺失或损坏会失败，不重新查询或修改快照。
+
+旧客户端的直接导出仍在同一任务内完成收集、复核、下载和打包。详细兼容边界、分页断点与一致性规则见[SQLite 与任务一致性](contracts.md#sqlite-与任务一致性)。

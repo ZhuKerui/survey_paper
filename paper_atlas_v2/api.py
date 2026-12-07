@@ -1,5 +1,7 @@
 """Small Semantic Scholar batches, verified graph coverage, and structured AI judgments."""
 from contextlib import nullcontext
+import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -7,11 +9,12 @@ import re
 import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from .rate_limit import SemanticScholarLimiter, retry_after_seconds
 from .paper import Paper
+from .links import http_url
 
 S2 = 'https://api.semanticscholar.org/graph/v1'
 METADATA_FIELDS = 'paperId,title,url,abstract,citationCount,referenceCount,publicationDate,venue,externalIds,openAccessPdf,authors'
@@ -20,6 +23,7 @@ DISCOVERY_GRAPH_FIELDS = METADATA_FIELDS + ',' + ','.join(
     kind + '.' + field for kind in ('references', 'citations') for field in METADATA_FIELDS.split(','))
 BATCH_SIZE = 50
 AUTHOR_BATCH_SIZE = 1000
+PDF_MAX_BYTES = 100 * 1024 * 1024
 EFFORTS = ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 QUOTA_ERRORS = {'credit_balance_exhausted', 'organization_spend_limit_exceeded', 'project_spend_limit_exceeded',
                 'organization_usage_limit_exceeded', 'insufficient_quota'}
@@ -60,6 +64,63 @@ class APIClient:
         self.local = threading.local()
         self.limiter = limiter or SemanticScholarLimiter(
             Path(__file__).resolve().parents[1] / 'data' / 's2_rate_limit.sqlite3', sleep=self._paced_sleep)
+
+    def download_pdf(self, url, target, context=None):
+        """Stream one candidate to a task-local file, without API credentials or pacing."""
+        if not http_url(url):
+            raise ValueError('PDF 链接必须是有效的 HTTP(S) 地址。')
+        target = Path(target)
+        temporary = target.with_suffix('.part')
+        check = context.check if context else lambda:None
+        check()
+        try:
+            parts = urlsplit(url)
+            host = parts.hostname.encode('idna').decode('ascii')
+            host = f'[{host}]' if ':' in host else host
+            netloc = host + (f':{parts.port}' if parts.port is not None else '')
+            # Preserve signed/escaped queries while accepting Unicode paper URLs.
+            encoded_url = urlunsplit((parts.scheme, netloc, quote(parts.path, safe="/%:@!$&'()*+,;=-._~"),
+                                     quote(parts.query, safe="/%?:@!$&'()*+,;=-._~"), ''))
+            request = Request(encoded_url, headers={'User-Agent':'PaperAtlas/2.0', 'Accept':'application/pdf'})
+            try:
+                response = self.opener(request, timeout=30)
+            except HTTPError as exc:
+                exc.close()
+                raise ValueError(f'PDF 下载 HTTP {exc.code}。') from None
+            except (OSError, HTTPException):
+                raise ValueError('无法连接 PDF 来源。') from None
+            with response:
+                headers = response.headers
+                length = headers.get('Content-Length', '')
+                length = int(length) if length.isdecimal() else None
+                if length is not None and length > PDF_MAX_BYTES:
+                    raise ValueError('PDF 文件超过 100 MiB。')
+                if 'text/html' in headers.get('Content-Type', '').lower():
+                    raise ValueError('PDF 链接返回了 HTML 页面。')
+                digest, total = hashlib.sha256(), 0
+                with temporary.open('wb') as output:
+                    while True:
+                        check()
+                        try:
+                            chunk = response.read(64 * 1024)
+                        except (OSError, HTTPException):
+                            raise ValueError('PDF 下载中断。') from None
+                        if not chunk:
+                            break
+                        if total == 0 and b'%PDF-' not in chunk[:1024]:
+                            raise ValueError('PDF 链接未返回有效的 PDF 文件。')
+                        total += len(chunk)
+                        if total > PDF_MAX_BYTES:
+                            raise ValueError('PDF 文件超过 100 MiB。')
+                        output.write(chunk)
+                        digest.update(chunk)
+                if not total or length is not None and total != length:
+                    raise ValueError('PDF 文件为空或下载不完整。')
+            check()
+            temporary.replace(target)
+            return {'bytes':total, 'sha256':digest.hexdigest()}
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def _paced_sleep(self, seconds):
         context = getattr(self.local, 'context', None)
@@ -276,7 +337,7 @@ class APIClient:
             directions[kind] = completed
 
     def graphs(self, papers, use_batch, context=None, on_paper=None, include_metadata=False,
-               strict_pagination=True, metrics=None):
+               strict_pagination=True, metrics=None, on_missing=None):
         """Fetch fresh graphs, resuming only checkpoints owned by this task."""
         collected, pending, output = {}, [], {}
         task_id = getattr(context, 'task', {}).get('id')
@@ -319,6 +380,9 @@ class APIClient:
                 records = [self.s2('/paper/' + quote(group[0]['paperId'], safe=''), {'fields':fields}, context=context)]
             for original, record in zip(group, records):
                 paper_id = original['paperId']
+                if record is None and on_missing:
+                    on_missing(paper_id)
+                    continue
                 if not isinstance(record, dict) or record.get('paperId') != paper_id:
                     raise ValueError(f'未取得论文 {paper_id} 的有效引用数据。')
                 self._validate_record(record)

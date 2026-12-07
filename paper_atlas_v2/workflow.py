@@ -3,14 +3,17 @@ import copy
 import os
 from pathlib import Path
 import re
+import shutil
 import threading
 import time
 import uuid
 
 from .api import APIClient, Cancelled, EFFORTS, UpstreamError
 from .paper import Paper
-from .papers import (export_bundle, export_filters, prefilter_filters, prefilter_groups, without_author_filter, identifier_from_url,
-                     input_paper, internal_edges, parse_csv, title_key)
+from .export_files import ExportFiles
+from .exports import internal_edges
+from .filters import export_filters, prefilter_filters, prefilter_groups, without_author_filter
+from .papers import identifier_from_url, input_paper, parse_csv, title_key
 
 
 class TaskContext:
@@ -57,6 +60,7 @@ class Service:
     def __init__(self, store, client=None, export_dir=None):
         self.store, self.client = store, client or APIClient(store)
         self.export_dir = Path(export_dir or store.path.parent / 'exports_v2')
+        self.export_files = ExportFiles(self.store, self.client, self.export_dir)
         self.lock = threading.RLock()
         self.active = {}
         self.requests = threading.BoundedSemaphore(16)
@@ -81,6 +85,12 @@ class Service:
                             path.unlink(missing_ok=True)
                         except OSError:
                             warnings.append(f'导出文件未能删除：{path}')
+                    pdf_dir = self.export_pdf_dir(task['id'])
+                    try:
+                        if pdf_dir.exists():
+                            shutil.rmtree(pdf_dir)
+                    except OSError:
+                        warnings.append(f'PDF 导出目录未能删除：{pdf_dir}')
                 except ValueError:
                     warnings.append(f'无效的导出任务 ID，未清理对应文件：{task["id"]}')
         return {'ok':True, 'workspaceId':workspace_id, 'warnings':warnings}
@@ -122,7 +132,7 @@ class Service:
     def start(self, workspace_id, kind, params=None, background=True):
         params = copy.deepcopy(params or {})
         export_papers = None
-        if kind not in ('import', 'discover', 'filter', 'export'):
+        if kind not in ('import', 'refresh', 'discover', 'filter', 'inspect', 'export'):
             raise ValueError('无效的模块。')
         with self.lock:
             self._idle(workspace_id)
@@ -142,6 +152,10 @@ class Service:
                                 'candidates':[], 'error':''} for row in rows]
                     self.store.mutate_workspace(workspace_id, lambda w:w['imports'].extend(entries))
                     params = {'rowIds':[row['id'] for row in entries]}
+            elif kind == 'refresh':
+                if not workspace['importedIds']:
+                    raise ValueError('请先导入至少一篇论文。')
+                params = {'paperIds':list(dict.fromkeys(workspace['importedIds']))}
             else:
                 self._ready(workspace)
                 if kind == 'discover':
@@ -153,7 +167,20 @@ class Service:
                         raise ValueError('当前范围内没有通过预筛选的论文；请调整条件、来源范围或“包括导入 paper”选项。')
                     params['paperIds'] = [p.paper_id for p in candidates]
                     params['prefilter'] = prefilter_filters(workspace.get('prefilter', {}))
-                if kind == 'export':
+                if kind == 'export' and 'inspectionId' in params:
+                    inspection_id = params['inspectionId']
+                    if not isinstance(inspection_id, str):
+                        raise ValueError('请先补全引用图并选择有效的查验结果。')
+                    inspection = self.store.get_task(inspection_id, include_results=False)
+                    source = self.store.export_snapshot(inspection_id, final=True)
+                    if (inspection['workspaceId'] != workspace_id or inspection['kind'] != 'inspect'
+                            or inspection['status'] != 'completed' or source is None):
+                        raise ValueError('只能导出当前工作区已完成的查验结果。')
+                    export_papers = [Paper.from_dict(p) for p in source['papers']]
+                    # A linked export always uses exactly the graph the user inspected.
+                    params = {**source['params'], 'inspectionId':inspection_id,
+                              'paperIds':[p.paper_id for p in export_papers]}
+                elif kind in ('inspect', 'export'):
                     strict = params.get('strictPagination', False)
                     refresh = params.get('refreshMetadata', False)
                     if type(strict) is not bool:
@@ -198,8 +225,37 @@ class Service:
 
     @staticmethod
     def _validate_filter(params):
+        if 'researchQuestion' in params:
+            question = params['researchQuestion']
+            if not isinstance(question, dict):
+                raise ValueError('研究问题必须包含结构化的文本字段。')
+            fields = (('title', '研究问题题目'), ('summary', 'Survey 核心问题（一句话）'),
+                      ('inclusionCriteria', '核心准入条件'), ('nonCoreCriteria', '不作为核心纳入条件'),
+                      ('boundaryPrinciples', '边界原则'))
+            normalized = {}
+            for key, label in fields:
+                value = question.get(key, '')
+                if not isinstance(value, str):
+                    raise ValueError(f'{label}必须是文本。')
+                normalized[key] = value.strip()
+            if not normalized['summary']:
+                raise ValueError('请用一句话概述 Survey 的核心问题。')
+            if len(normalized['title']) > 200:
+                raise ValueError('研究问题题目最多 200 字。')
+            if sum(len(normalized[key]) for key, _ in fields[1:]) > 20000:
+                raise ValueError('研究问题的四项内容合计最多 20000 字。')
+            # Only these four content fields enter the model context. The title
+            # is a local label, and a client-supplied query cannot override them.
+            params['researchQuestion'] = normalized
+            params['query'] = '\n\n'.join(f'{label}：\n{normalized[key] or "（未设置）"}'
+                                          for key, label in fields[1:]) + (
+                '\n\n请围绕核心问题判断相关性，并遵守核心准入条件和边界原则。'
+                '“不作为核心纳入条件”中列出的因素不得单独作为必须满足的门槛；'
+                '未设置的部分不增加额外条件。')
         query, model = params.get('query'), params.get('model')
-        if not isinstance(query, str) or not query.strip() or len(query) > 20000 or not isinstance(model, str) or not model.strip():
+        if (not isinstance(query, str) or not query.strip()
+                or 'researchQuestion' not in params and len(query) > 20000
+                or not isinstance(model, str) or not model.strip()):
             raise ValueError('请填写筛选要求和模型。')
         if not os.getenv('OPENAI_API_KEY', '').strip():
             raise ValueError('服务器未配置 OPENAI_API_KEY。')
@@ -307,17 +363,18 @@ class Service:
 
     def _enrich_papers(self, workspace_id, paper_ids, ctx=None, on_complete=None):
         """Collect current endpoint author metrics for the stored paper identities."""
-        papers = {pid:self.store.get_paper(workspace_id, pid) for pid in dict.fromkeys(paper_ids)}
         by_author, remaining = {}, {}
-        for pid,paper in papers.items():
-            paper.set_authors(paper.authors)
-            remaining[pid] = set()
-            for key in ('firstAuthor', 'lastAuthor'):
-                author_id = (paper.get(key) or {}).get('authorId')
-                if author_id:
-                    by_author.setdefault(author_id, set()).add(pid)
-                    remaining[pid].add(author_id)
-            self.store.save_papers(workspace_id, [paper])
+        with self.lock:
+            papers = self.store.get_papers(workspace_id, dict.fromkeys(paper_ids))
+            for pid,paper in papers.items():
+                paper.set_authors(paper.authors)
+                remaining[pid] = set()
+                for key in ('firstAuthor', 'lastAuthor'):
+                    author_id = (paper.get(key) or {}).get('authorId')
+                    if author_id:
+                        by_author.setdefault(author_id, set()).add(pid)
+                        remaining[pid].add(author_id)
+            self.store.save_papers(workspace_id, papers.values())
 
         def finish(pid):
             if ctx:
@@ -335,16 +392,19 @@ class Service:
         def save_metrics(author_id, record):
             if ctx:
                 ctx.check()
-            for pid in by_author[author_id]:
-                paper = papers[pid]
-                if (paper.first_author or {}).get('authorId') == author_id:
-                    paper.set_first_author_metrics(record)
-                else:
-                    paper.set_last_author_metrics(record)
-                self.store.save_papers(workspace_id, [paper])
-                remaining[pid].discard(author_id)
-                if not remaining[pid]:
-                    finish(pid)
+            with self.lock:
+                for pid in by_author[author_id]:
+                    # A screening history may have been deleted during the API request.
+                    paper = self.store.get_paper(workspace_id, pid)
+                    if (paper.first_author or {}).get('authorId') == author_id:
+                        paper.set_first_author_metrics(record)
+                    else:
+                        paper.set_last_author_metrics(record)
+                    self.store.save_papers(workspace_id, [paper])
+                    papers[pid] = paper
+                    remaining[pid].discard(author_id)
+                    if not remaining[pid]:
+                        finish(pid)
         self.client.author_metrics(list(by_author), ctx, save_metrics)
         return papers
 
@@ -435,11 +495,86 @@ class Service:
             paper.set_graph(kind, graph)
         return paper
 
+    @staticmethod
+    def _discovered_paper(pid, old, record, sources):
+        metadata = Paper.merge_metadata(old, record, {'paperId':pid})
+        paper = Paper.from_sources(metadata, (old or {}).get('provided'), old)
+        paper.add_sources(sources)
+        return paper
+
+    def _run_refresh(self, ctx):
+        task = ctx.task
+        workspace_id = task['workspaceId']
+        ids = task['params']['paperIds']
+        imported = set(self.store.get_workspace(workspace_id, include_papers=False)['importedIds'])
+        results = {r['paperId']:r['status'] for r in self.store.get_task(task['id'])['results']}
+        ctx.status('正在重新查询导入论文的元数据和双向引用…', total=len(ids),
+                   done=sum(status != 'graph' for status in results.values()))
+
+        def save_status(pid, status):
+            self.store.save_result(task['id'], pid, {'paperId':pid, 'status':status})
+            results[pid] = status
+            if status != 'graph':
+                ctx.step()
+
+        def unavailable(pid):
+            ctx.check()
+            ctx.warning(pid, 'Semantic Scholar 未返回此论文，已保留原数据。')
+            save_status(pid, 'unavailable')
+
+        def save_graph(pid, data):
+            ctx.check()
+            sources, related = {}, {}
+            for direction, graph in data['graphs'].items():
+                for neighbor in graph['ids']:
+                    if neighbor not in imported:
+                        sources.setdefault(neighbor, []).append({'paperId':pid, 'kind':direction})
+                for neighbor, record in graph['records'].items():
+                    if neighbor in sources:
+                        related[neighbor] = Paper.merge_metadata(related.get(neighbor), record)
+
+            with self.lock:
+                old = self.store.get_papers(workspace_id, [pid, *sources])
+                seed = old[pid]
+                graphs = {}
+                for direction, graph in data['graphs'].items():
+                    if graph['status'] != 'complete':
+                        known = seed.get(direction)
+                        merged = list(dict.fromkeys(graph['ids'] + (known or [])))
+                        if len(merged) > len(graph['ids']):
+                            graph = {**graph, 'ids':merged,
+                                     'warnings':[*graph['warnings'], '引用列表不完整，已保留此前取得的关系。']}
+                        elif not merged and graph['status'] == 'unavailable':
+                            graph = {**graph, 'ids':known}
+                    graphs[direction] = graph
+                paper = self._graph_paper(seed, {'record':Paper.merge_metadata(seed, data['record']), 'graphs':graphs})
+                neighbors = [self._discovered_paper(key, old.get(key), related.get(key), provenance)
+                             for key, provenance in sources.items()]
+                self.store.save_papers(workspace_id, [paper, *neighbors])
+                if paper.metadata_missing:
+                    ctx.warning(pid, '数据源未提供部分字段：' + '、'.join(paper.metadata_missing))
+                for direction, graph in graphs.items():
+                    for message in graph['warnings']:
+                        ctx.warning(pid, message, direction)
+                save_status(pid, 'graph')
+
+        pending = self.store.get_papers(workspace_id, [pid for pid in ids if pid not in results])
+        self.client.graphs(list(pending.values()), True, ctx, save_graph, include_metadata=True, on_missing=unavailable)
+        ctx.check()
+        ctx.status('正在更新导入论文首末作者累计被引次数…')
+        self._enrich_papers(workspace_id, [pid for pid in ids if results[pid] == 'graph'], ctx,
+                            lambda pid:save_status(pid, 'updated'))
+        ctx.check()
+        updated = sum(status == 'updated' for status in results.values())
+        unavailable_count = len(ids) - updated
+        ctx.status(f'已更新 {updated}/{len(ids)} 篇导入论文。' +
+                   (f'上游未返回 {unavailable_count} 篇，已保留原数据。' if unavailable_count else ''))
+
     def _merge_graph(self, workspace_id, paper_id, data, ctx):
         with self.lock:
             ctx.task['warnings'] = [w for w in ctx.task['warnings']
                                     if not (w['paperId']==paper_id and w['kind'] in data['graphs'])]
-        old = (self.store.export_paper(ctx.task['id'], paper_id) if ctx.task['kind'] == 'export'
+        old = (self.store.export_paper(ctx.task['id'], paper_id) if ctx.task['kind'] in ('inspect', 'export')
                else self.store.get_paper(workspace_id, paper_id))
         paper = self._graph_paper(old, data)
         if paper.metadata_missing:
@@ -447,7 +582,7 @@ class Service:
         for kind, graph in data['graphs'].items():
             for message in graph['warnings']:
                 ctx.warning(paper_id, message, kind)
-        if ctx.task['kind'] == 'export':
+        if ctx.task['kind'] in ('inspect', 'export'):
             self.store.save_export_paper(ctx.task['id'], paper)
             live = self.store.get_paper(workspace_id, paper_id)
             self.store.save_papers(workspace_id, [self._graph_paper(live, data)])
@@ -481,10 +616,7 @@ class Service:
                             sources.setdefault(pid, []).append({'paperId':seed_id, 'kind':kind})
             additions = []
             for pid, provenance in sources.items():
-                old = workspace['papers'].get(pid)
-                record = Paper.merge_metadata(old, related.get(pid), {'paperId':pid})
-                paper = Paper.from_sources(record, (old or {}).get('provided'), old)
-                paper.add_sources(provenance)
+                paper = self._discovered_paper(pid, workspace['papers'].get(pid), related.get(pid), provenance)
                 # Newly discovered papers retain references/citations=None: no second hop.
                 workspace['papers'][pid] = paper
                 additions.append(paper)
@@ -579,6 +711,8 @@ class Service:
                     continue
                 assessment = {**self._combine(verdicts, judgments), 'taskId':task['id'], 'query':params['query'],
                               'model':params['model'], 'updated':time.time()}
+                if 'researchQuestion' in params:
+                    assessment['researchQuestion'] = copy.deepcopy(params['researchQuestion'])
                 if include_imported:
                     assessment['includeImported'] = True
                 with self.lock:
@@ -649,11 +783,17 @@ class Service:
         resolved = {p.paper_id:p for p in self._export_author_info(pending, ctx)} if pending else {}
         return [resolved.get(p.paper_id, p) for p in papers], list(resolved.values())
 
+    def _run_inspect(self, ctx):
+        self._run_export(ctx)
+
     def _run_export(self, ctx):
         workspace_id = ctx.task['workspaceId']
         frozen = self.store.export_snapshot(ctx.task['id'], final=True)
         if frozen:
-            self._package_export(ctx, frozen)
+            self._finish_inspection(ctx, frozen) if ctx.task['kind'] == 'inspect' else self._package_export(ctx, frozen)
+            return
+        if ctx.task['params'].get('inspectionId'):
+            self._export_inspection(ctx)
             return
         papers = self.store.export_papers(ctx.task['id'])
         filters = export_filters(ctx.task['params'])
@@ -731,6 +871,8 @@ class Service:
         selected = [p for p in selected if p.matches_export(filters)]
         ids = {p.paper_id for p in selected}
         update_yield()
+        pdf_downloads = [] if ctx.task['kind'] == 'inspect' else self.export_files.download(ctx, selected)
+        ctx.check()
         inputs = self.store.export_snapshot(ctx.task['id'])
         selected_ids = {p.paper_id for p in selected}
         decisions = [{'paperId':p.paper_id, 'selected':p.paper_id in selected_ids,
@@ -745,34 +887,61 @@ class Service:
             'formatVersion':1, 'taskId':ctx.task['id'], 'workspaceId':workspace_id,
             'createdAt':inputs['createdAt'], 'finalizedAt':time.time(), 'params':inputs['params'],
             'inputPapers':inputs['papers'], 'papers':[{**p.to_dict(), 'relevance':p.export_relevance(filters)} for p in selected],
+            'pdfDownloads':pdf_downloads,
             'decisions':decisions, 'warnings':copy.deepcopy(ctx.task['warnings']),
             'stats':stats})
-        self._package_export(ctx, frozen)
+        self._finish_inspection(ctx, frozen) if ctx.task['kind'] == 'inspect' else self._package_export(ctx, frozen)
 
-    def _package_export(self, ctx, frozen):
-        selected = [Paper.from_dict(p) for p in frozen['papers']]
+    def _finish_inspection(self, ctx, frozen):
         ctx.task['snapshot'] = {'sha256':frozen['sha256'], 'finalizedAt':frozen['finalizedAt'],
-                                'paperCount':len(selected), 'refreshMetadata':frozen['params']['refreshMetadata']}
+                                'paperCount':len(frozen['papers']), 'refreshMetadata':frozen['params']['refreshMetadata']}
         ctx.task['stats'] = copy.deepcopy(frozen['stats'])
         ctx.task['warnings'] = copy.deepcopy(frozen['warnings'])
-        bundle, edges = export_bundle(selected, frozen['params'])
-        ctx.status('正在打包 papers.csv、papers_meta.csv、papers_download.json 与 citations.csv…')
-        self.export_dir.mkdir(parents=True, exist_ok=True)
-        target = self.export_path(ctx.task['id'])
-        temporary = target.with_suffix('.part')
-        temporary.write_bytes(bundle)
-        ctx.check()
-        temporary.replace(target)
-        ctx.task['stats'].update(papers=len(selected), edges=edges, warnings=len(ctx.task['warnings']),
-                                 excludedAfterRefresh=len(frozen['inputPapers'])-len(selected))
         ctx.step()
-        extra = f'冻结范围中，{len(frozen["inputPapers"])-len(selected)} 篇不满足筛选条件。' if len(selected) < len(frozen['inputPapers']) else ''
-        ctx.status(f'已准备 {len(selected)} 篇论文、{edges} 条引用关系，已保存导出快照。'+extra)
+        ctx.status(f'引用图已准备：{len(frozen["papers"])} 篇论文、{frozen["stats"]["edges"]} 条引用关系。'
+                   '可在下方查验，确认后点击“导出 ZIP”。')
+
+    def _export_inspection(self, ctx):
+        # The immutable source remains available even if its task is soft-deleted.
+        source = self.store.export_snapshot(ctx.task['params']['inspectionId'], final=True)
+        if source is None:
+            raise ValueError('查验结果不存在，请重新补全引用图。')
+        papers = self.store.export_papers(ctx.task['id'])
+        ctx.task['stats'] = copy.deepcopy(source['stats'])
+        ctx.task['warnings'] = copy.deepcopy(source['warnings'])
+        pdf_downloads = self.export_files.download(ctx, papers)
+        ctx.check()
+        inputs = self.store.export_snapshot(ctx.task['id'])
+        snapshot = {key:copy.deepcopy(value) for key,value in source.items() if key != 'sha256'}
+        snapshot.update(taskId=ctx.task['id'], createdAt=inputs['createdAt'], finalizedAt=time.time(),
+                        params=ctx.task['params'], inspectionId=ctx.task['params']['inspectionId'],
+                        inspectionSha256=source['sha256'], pdfDownloads=pdf_downloads,
+                        warnings=copy.deepcopy(ctx.task['warnings']),
+                        stats={**copy.deepcopy(ctx.task['stats']), 'warnings':len(ctx.task['warnings'])})
+        self._package_export(ctx, self.store.finalize_export(ctx.task['id'], snapshot))
+
+    def inspection_graph(self, task_id):
+        task = self.store.get_task(task_id, include_results=False)
+        snapshot = self.store.export_snapshot(task_id, final=True)
+        if task['kind'] != 'inspect' or task['status'] != 'completed' or snapshot is None:
+            raise ValueError('引用图尚未成功补全，暂不可查验。')
+        fields = ('paperId', 'label', 'title', 'url', 'abstract', 'citationCount', 'date', 'venue',
+                  'authors', 'firstAuthor', 'lastAuthor', 'imported', 'relevance')
+        papers = [Paper.from_dict(p) for p in snapshot['papers']]
+        return {'taskId':task_id, 'workspaceId':task['workspaceId'], 'sha256':snapshot['sha256'],
+                'finalizedAt':snapshot['finalizedAt'], 'params':snapshot['params'],
+                'papers':[{**{key:p.get(key) for key in fields}, 'pdfCandidates':p.pdf_candidates} for p in papers],
+                'edges':[{'source':a, 'target':b} for a,b in sorted(internal_edges(papers))],
+                'stats':snapshot['stats'], 'warnings':snapshot['warnings']}
+
+    def _package_export(self, ctx, frozen):
+        self.export_files.package(ctx, frozen)
+
+    def export_pdf_dir(self, task_id):
+        return self.export_files.pdf_dir(task_id)
 
     def export_path(self, task_id):
-        if not isinstance(task_id, str) or len(task_id) != 32 or any(c not in '0123456789abcdef' for c in task_id):
-            raise ValueError('无效的任务 ID。')
-        return self.export_dir / (task_id + '.zip')
+        return self.export_files.path(task_id)
 
     def review(self, workspace_id, paper_id, value):
         # Keep a clear response for older clients without allowing score bypasses.

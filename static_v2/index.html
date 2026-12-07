@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Paper Atlas v2 · 文献工作台</title><script src="/theme.js"></script><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Paper Atlas v2 · 文献工作台</title><script src="/theme.js"></script><link rel="stylesheet" href="/style.css"><script defer src="/graph.js"></script><script defer src="/app.js"></script></head>
 <body>
 <main id="top">
   <header><a class="brand" href="#import-module">◈ Paper Atlas <span>v2</span></a><div class="header-actions"><div id="config" class="config">正在读取配置…</div><label class="theme-switch"><input id="theme-toggle" type="checkbox" role="switch" aria-label="深色主题"><span class="theme-switch-track" aria-hidden="true"></span><span>深色主题</span></label></div></header>
@@ -16,7 +16,7 @@
     <button id="discover-tab" type="button" role="tab" data-module="discover" aria-controls="discover-module" aria-selected="false" tabindex="-1"><span class="tab-step">02</span><span>搜索引用</span><small id="discover-tab-status">0 篇发现</small></button>
     <button id="prefilter-tab" type="button" role="tab" data-module="prefilter" aria-controls="prefilter-module" aria-selected="false" tabindex="-1"><span class="tab-step">03</span><span>预筛选</span><small id="prefilter-tab-status">0 篇保留</small></button>
     <button id="filter-tab" type="button" role="tab" data-module="filter" aria-controls="filter-module" aria-selected="false" tabindex="-1"><span class="tab-step">04</span><span>AI 筛选</span><small id="filter-tab-status">0 篇已评分</small></button>
-    <button id="export-tab" type="button" role="tab" data-module="export" aria-controls="export-module" aria-selected="false" tabindex="-1"><span class="tab-step">05</span><span>导出筛选结果</span><small id="export-tab-status">尚未导出</small></button>
+    <button id="export-tab" type="button" role="tab" data-module="export" aria-controls="export-module" aria-selected="false" tabindex="-1"><span class="tab-step">05</span><span>筛选结果查验</span><small id="export-tab-status">尚未补全引用图</small></button>
   </div>
 
   <section id="import-module" class="module" role="tabpanel" aria-labelledby="import-tab" tabindex="0">
@@ -24,7 +24,8 @@
     <div class="module-controls"><h3 class="area-heading">添加论文</h3><div class="import-grid"><form id="single-form"><label>论文标题<input id="paper-title" placeholder="例如：Attention Is All You Need" maxlength="2000" required></label><details><summary>已有论文信息（可选）</summary><div class="optional-fields"><label>简称<input id="paper-label"></label><label>paperId<input id="paper-id" placeholder="Semantic Scholar ID / DOI:… / ARXIV:…"></label><label>论文链接<input id="paper-url" type="url"></label><label>发表来源（venue）<input id="paper-venue" placeholder="会议或期刊名称"></label><label>被引量<input id="paper-citation" type="number" min="0" step="1"></label><label>发表 / 修订日期<input id="paper-date" type="date"></label><label class="wide">摘要<textarea id="paper-abstract" rows="3"></textarea></label></div></details><button id="import-single">导入这篇论文 ↗</button></form>
       <form id="csv-form" class="csv-box"><h3>批量导入 CSV</h3><p>兼容本工具导出的 papers.csv，也支持只有标题列的清单。</p><label>选择论文清单<input id="csv-file" type="file" accept=".csv,text/csv,.tsv,text/tab-separated-values" required></label><small>最多 1000 行、5 MB；支持 UTF-8、UTF-16、GB18030。其它列均可省略；是否参与预筛选和 AI 由全局“包括导入 paper”控制，CSV 中的 relevance 不作为 AI 评分导入。</small><button id="import-csv" class="secondary">导入 CSV ↗</button></form></div>
     </div>
-    <div class="module-results"><h3 class="area-heading">导入进度与结果</h3><div id="import-task" class="task" hidden></div><div id="pending-imports"></div>
+    <div class="module-results"><div class="section-heading"><h3 class="area-heading">导入进度与结果</h3><button id="refresh-imported" type="button" class="secondary" disabled>更新论文数据</button></div>
+      <div id="import-task" class="task" hidden></div><div id="refresh-task" class="task" hidden></div><div id="pending-imports"></div>
       <div id="import-list">
         <div id="import-table-container" hidden>
           <p id="import-table-summary" class="import-summary"></p>
@@ -92,7 +93,15 @@
   <section id="filter-module" class="module filter-module" role="tabpanel" aria-labelledby="filter-tab" tabindex="0" hidden>
     <div class="module-heading"><span class="step">04</span><div><div class="eyebrow">AI RELEVANCE FILTER</div><h2>让研究问题引导筛选</h2><p id="filter-description">AI 对通过预筛选的论文记录实际 relevance 分数；导入论文是否参与由全局选项控制。</p></div></div>
     <div class="action-row"><p id="filter-prefilter-summary" class="meta"></p><button id="filter-edit-prefilter" type="button" class="secondary">前往预筛选</button></div>
-    <div class="module-controls"><h3 class="area-heading">设置 AI 筛选</h3><form id="filter-form"><label>研究问题<textarea id="filter-query" rows="3" placeholder="例如：研究为 GUI 或 Web agents 设计的长期记忆机制" maxlength="20000" required></textarea></label><div class="filter-options">
+    <div class="module-controls"><h3 class="area-heading">设置 AI 筛选</h3><form id="filter-form">
+    <div class="research-question-fields">
+      <label>研究问题题目 / 标签（可选）<input id="filter-title" maxlength="200" placeholder="例如：GUI agents 长期记忆综述" aria-describedby="filter-title-help"><small id="filter-title-help">用于识别本次筛选和历史记录，不发送给 AI。</small></label>
+      <label>一句话概述 Survey 的核心问题（必填）<textarea id="filter-query" rows="2" placeholder="例如：GUI 或 Web agents 如何通过长期记忆提升跨任务的决策表现？" maxlength="20000" required></textarea></label>
+      <label>核心准入条件<textarea id="filter-inclusion" rows="3" placeholder="列出论文必须满足的核心条件，可分行填写。例如：研究对象为 GUI 或 Web agents；提出或评估可跨任务保留的记忆机制。" maxlength="20000" aria-describedby="research-question-help"></textarea></label>
+      <label>不作为核心纳入条件<textarea id="filter-non-core" rows="3" placeholder="列出不应被当作必备门槛的因素。例如：不要求使用特定模型，不要求开源代码，不以实验规模作为核心门槛。" maxlength="20000" aria-describedby="research-question-help"></textarea></label>
+      <label>边界原则<textarea id="filter-boundaries" rows="3" placeholder="说明容易混淆的情况如何取舍。例如：仅在单次任务内使用上下文窗口的工作不纳入；同时涉及多类 agent 的论文，需明确包含 GUI 或 Web 场景。" maxlength="20000" aria-describedby="research-question-help"></textarea></label>
+    </div>
+    <p id="research-question-help" class="meta">四项内容将作为 AI 的筛选要求，合计最多 20000 字。后三项可留空，表示没有额外条件。</p><div class="filter-options">
       <label>模型<input id="model" value="gpt-6-luna" list="models" required><datalist id="models"></datalist></label><button id="refresh-models" type="button" class="secondary">刷新模型</button>
       <label>Thinking effort<select id="effort"><option value="default">模型默认</option><option>none</option><option>minimal</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select></label>
       <label>并行论文数<input id="concurrency" type="number" min="1" max="16" step="1" value="1" required></label><label>每篇判定次数<input id="judgments" type="number" min="1" max="16" step="1" value="1" required></label>
@@ -107,15 +116,18 @@
   </section>
 
   <section id="export-module" class="module" role="tabpanel" aria-labelledby="export-tab" tabindex="0" hidden>
-    <div class="module-heading"><span class="step">05</span><div><h2>导出筛选结果</h2><p id="export-description">导出通过全部筛选的新发现论文；导入论文是否参与筛选由全局选项控制。</p></div></div>
-    <div class="module-controls"><h3 class="area-heading">设置导出条件</h3><label class="threshold-option">relevance threshold（0–1）<input id="relevance-threshold" type="number" min="0" max="1" step="any" value="0" required aria-describedby="threshold-help"></label><p id="threshold-help" class="meta">只导出 relevance &gt; threshold 的论文，等于阈值时不导出。例如 0.5 表示高于 50%；阈值为 1 时没有论文入选。调整阈值无需重新调用 AI。</p>
+    <div class="module-heading"><span class="step">05</span><div><h2>筛选结果查验</h2><p id="export-description">先补全入选论文的引用关系，在交互图中查验，再导出同一份结果。</p></div></div>
+    <div class="module-controls"><h3 class="area-heading">设置查验条件</h3><label class="threshold-option">relevance threshold（0–1）<input id="relevance-threshold" type="number" min="0" max="1" step="any" value="0" required aria-describedby="threshold-help"></label><p id="threshold-help" class="meta">只保留 relevance &gt; threshold 的论文，等于阈值时不入选。调整阈值后重新补全引用图，无需重新调用 AI。</p>
     <div class="action-row"><p id="export-prefilter-summary" class="meta"></p><button id="export-edit-prefilter" type="button" class="secondary">调整预筛选条件</button></div>
     <div id="export-filter-status" class="warning" role="status" aria-live="polite"></div>
-    <label class="export-option"><input id="refresh-export-metadata" type="checkbox">刷新论文信息后导出（较慢）</label><small>勾选后，先刷新 relevance 超过阈值的全部论文，再应用引用量、日期等条件；可找回被旧数据提前排除的论文。默认使用现有数据初筛。两种方式均冻结任务输入、最终名单及引用图，暂停期间的编辑不改变本次输入。</small>
+    <label class="export-option"><input id="refresh-export-metadata" type="checkbox">补全引用图前刷新论文信息（较慢）</label><small>勾选后，先刷新 relevance 超过阈值的全部论文，再应用引用量、日期等条件；可找回被旧数据提前排除的论文。默认使用现有数据初筛。两种方式均冻结任务输入、最终名单及引用图，暂停期间的编辑不改变本次输入。</small>
     <label class="export-option"><input id="strict-pagination" type="checkbox">严格分页补全（较慢）</label><small>默认使用批量返回的双向关系，null、总数未知或计数差异会提示可能缺边，不自动逐篇补查。勾选后，对完整性不确定的列表逐篇分页验证；仍可能遇到数据源未提供关系。</small>
-    <p class="export-schema"><code>papers.csv</code>：简称、论文标题、paperId、abstract。<br><code>papers_meta.csv</code>：简称、论文标题、论文链接、paperId、citation number、date、relevance。<br><code>papers_download.json</code>：论文对象数组，每项包含简称、论文标题、论文链接、paperId、其他链接；其他链接为“来源名称 → 链接数组”的字典，收集 DOI、arXiv、PubMed、PMC、ACL、DBLP 和开放 PDF 等非 Semantic Scholar 地址；同一来源的多条链接均保留并去重，没有时为 {}。<br><code>citations.csv</code>：source、target，使用 paperId，表示 source 引用 target。</p><small>导出前批量补齐入选论文的双向引用；只保留两端均在导出清单中的边。无 paperId 或出版方未提供的引用会明确报告。HTTP 错误或取消时不生成文件。</small>
-    <div class="action-row export-action"><button id="export">补全引用图并导出 ZIP ↓</button><strong id="export-count">0 篇论文</strong></div></div>
-    <div class="module-results"><h3 class="area-heading">导出进度与结果</h3><p id="export-empty" class="meta">尚无导出任务。设置条件后，点击上方按钮生成导出文件。</p><div id="export-task" class="task" hidden></div>
+    <p class="export-schema"><code>papers.csv</code>：简称、论文标题、paperId、abstract。<br><code>papers_meta.csv</code>：简称、论文标题、论文链接、paperId、citation number、date、relevance。<br><code>papers_download.json</code>：论文对象数组，每项包含简称、论文标题、论文链接、paperId、其他链接；其他链接为“来源名称 → 链接数组”的字典，收集 DOI、arXiv、PubMed、PMC、ACL、DBLP 和开放 PDF 等非 Semantic Scholar 地址；同一来源的多条链接均保留并去重，没有时为 {}。<br><code>citations.csv</code>：source、target，使用 paperId，表示 source 引用 target。<br><code>papers/简称.pdf</code>：自动尝试原始及推导 PDF 候选，每篇保存首个成功下载的文件；同名加序号。</p><small>导出前批量补齐入选论文的双向引用；只保留两端均在导出清单中的边。无 paperId 或出版方未提供的引用会明确报告。引用查询失败或取消时不生成 ZIP；PDF 下载失败会记录说明，仍保留论文清单和其它成功的 PDF。</small>
+    <div class="action-row export-action"><button id="complete-graph">补全引用图</button><button id="export" class="secondary" disabled>导出 ZIP</button><strong id="export-count">0 篇论文</strong></div><p id="inspection-status" class="meta" role="status" aria-live="polite">先补全引用图，查验后再导出 ZIP。PDF 在导出 ZIP 时下载。</p></div>
+    <div class="module-results"><h3 class="area-heading">查验与导出进度</h3><p id="export-empty" class="meta">尚无查验任务。设置条件后，点击“补全引用图”。</p><div id="inspect-task" class="task" hidden></div><div id="export-task" class="task" hidden></div>
+      <div id="inspection-picker" class="inspection-picker" hidden><label>查看已补全的结果<select id="inspection-select" aria-label="选择查验结果"></select></label><p id="inspection-summary" class="meta"></p></div>
+      <div id="inspection-error" class="warning" role="status"></div><button id="retry-inspection" class="secondary" hidden>重新载入引用图</button>
+      <div id="citation-graph" class="citation-graph" hidden></div>
       <div class="action-row"><a id="download-export" class="button secondary" hidden>下载上次导出</a><a id="download-snapshot" class="button secondary" hidden target="_blank" rel="noopener noreferrer">查看导出快照 JSON</a></div><p id="last-export-filters" class="meta" hidden></p>
     </div>
   </section>

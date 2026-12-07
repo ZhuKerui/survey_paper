@@ -1,0 +1,155 @@
+"""Graph preparation and ZIP export share an immutable, workspace-owned selection."""
+import csv
+import io
+import unittest
+from unittest.mock import patch
+import zipfile
+
+from tests_v2.support import Harness, PDFResponse, A, B, C, D
+from paper_atlas_v2.workflow import Service
+
+
+class InspectionTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+        self.addCleanup(self.h.close)
+
+    def inspect(self, **params):
+        task = self.h.run('inspect', params)
+        self.assertEqual(task['status'], 'completed', task['error'])
+        return task, self.h.service.inspection_graph(task['id'])
+
+    def test_prepare_collects_only_selected_internal_edges_without_pdf_or_zip(self):
+        self.h.http.records[A].update(openAccessPdf={'url':'https://example.org/a.pdf'},
+                                     references=[{'paperId':A}, {'paperId':B}, {'paperId':C}])
+        self.h.http.records[B]['externalIds'] = {'ArXiv':'2501.12345'}
+        self.h.http.records[B]['references'] = []
+        self.h.import_ids(A, B, D)
+        self.h.http.calls.clear()
+        task, graph = self.inspect()
+        self.assertEqual([p['paperId'] for p in graph['papers']], [A, B, D])
+        self.assertEqual(graph['edges'], [{'source':A, 'target':B}])
+        self.assertEqual(task['stats']['edges'], 1)
+        self.assertFalse(self.h.service.export_path(task['id']).exists())
+        self.assertFalse(self.h.service.export_pdf_dir(task['id']).exists())
+        self.assertEqual(self.h.http.pdf_calls, [])
+        self.assertEqual(graph['papers'][1]['pdfCandidates'][0]['source'], 'arxiv')
+        self.assertEqual(graph['papers'][0]['relevance'], 1)
+        self.assertNotIn('inputPapers', graph)
+        self.assertNotIn('papers', task['snapshot'])
+        before = len(self.h.http.calls)
+        self.assertEqual(self.h.service.inspection_graph(task['id']), graph)
+        self.assertEqual(len(self.h.http.calls), before, 'Viewing a graph never calls external APIs')
+
+    def test_linked_export_downloads_pdfs_but_never_requeries_graph_or_refilters_frozen_papers(self):
+        self.h.http.records[A]['openAccessPdf'] = {'url':'https://example.org/a.pdf'}
+        self.h.import_ids(A, B)
+        inspection, graph = self.inspect(strictPagination=True, refreshMetadata=True)
+        source = self.h.store.export_snapshot(inspection['id'], final=True)
+        self.h.store.edit_paper(self.h.id, A, lambda p:p.update(label='Changed', references=[], citationCount=0))
+        self.h.service.save_prefilter(self.h.id, {'includeImported':True, 'minCitations':999})
+        self.h.http.calls.clear()
+        with (patch.object(self.h.client, 'graphs', side_effect=AssertionError('No graph request')),
+              patch.object(self.h.client, 'metadata', side_effect=AssertionError('No metadata request'))):
+            task = self.h.run('export', {'inspectionId':inspection['id'], 'paperIds':[C], 'relevanceThreshold':1,
+                                         'includeImported':True, 'minCitations':999})
+        self.assertEqual(task['status'], 'completed', task['error'])
+        self.assertEqual(self.h.http.calls, [])
+        self.assertEqual(len(self.h.http.pdf_calls), 1)
+        with zipfile.ZipFile(self.h.service.export_path(task['id'])) as archive:
+            rows = list(csv.DictReader(io.StringIO(archive.read('papers.csv').decode('utf-8-sig'))))
+            edges = list(csv.DictReader(io.StringIO(archive.read('citations.csv').decode('utf-8-sig'))))
+            self.assertEqual([p['paperId'] for p in rows], [p['paperId'] for p in graph['papers']])
+            self.assertEqual(rows[0]['简称'], 'Paper A')
+            self.assertEqual(edges, graph['edges'])
+            self.assertTrue(archive.read('papers/Paper A.pdf').startswith(b'%PDF-'))
+        snapshot = self.h.store.export_snapshot(task['id'], final=True)
+        self.assertEqual(snapshot['papers'], source['papers'])
+        self.assertEqual(snapshot['inputPapers'], source['inputPapers'])
+        self.assertEqual(snapshot['decisions'], source['decisions'])
+        self.assertEqual(snapshot['inspectionSha256'], source['sha256'])
+        self.assertEqual(self.h.store.export_snapshot(inspection['id'], final=True), source)
+
+    def test_linked_export_rejects_other_workspace_wrong_kind_unfinished_and_invalid_sources(self):
+        self.h.import_ids(A)
+        inspection, _ = self.inspect()
+        ordinary_export = self.h.run('export')
+        invalid = [None, [], {}, 12, '', 'missing', ordinary_export['id']]
+        other_id = self.h.store.create_workspace('Other')['id']
+        self.h.service.start(other_id, 'import', {'papers':[{'title':'Paper A', 'paperId':A}]}, background=False)
+        with self.assertRaisesRegex(ValueError, '当前工作区'):
+            self.h.service.start(other_id, 'export', {'inspectionId':inspection['id']}, background=False)
+        task = self.h.store.get_task(inspection['id'], include_results=False)
+        task['status'] = 'failed'
+        self.h.store.save_task(task)
+        invalid.append(inspection['id'])
+        before = len(self.h.store.list_tasks(self.h.id))
+        for source in invalid:
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                self.h.run('export', {'inspectionId':source})
+        self.assertEqual(len(self.h.store.list_tasks(self.h.id)), before)
+
+    def test_cancelled_preparation_resumes_original_criteria_and_restores_after_restart(self):
+        self.h.import_ids(A, B)
+        def cancel(call):
+            if 'references.paperId' in call['params'].get('fields', ''):
+                self.h.service.cancel(self.h.service.active[self.h.id]['task']['id'])
+        self.h.http.hook = cancel
+        task = self.h.run('inspect', {'strictPagination':True})
+        self.assertEqual(task['status'], 'cancelled')
+        with self.assertRaises(ValueError):
+            self.h.service.inspection_graph(task['id'])
+        self.h.service.save_prefilter(self.h.id, {'includeImported':True, 'requireAbstract':True})
+        self.h.http.hook = None
+        resumed = self.h.service.resume(task['id'], background=False)
+        self.assertEqual(resumed['status'], 'completed', resumed['error'])
+        self.assertFalse(resumed['params']['includeImported'])
+        graph = self.h.service.inspection_graph(task['id'])
+        self.h.service = Service(self.h.store, self.h.client, self.h.root/'exports')
+        self.assertEqual(self.h.service.inspection_graph(task['id']), graph)
+        self.assertEqual(self.h.http.pdf_calls, [])
+
+    def test_cancelled_linked_pdf_download_resumes_without_graph_calls(self):
+        self.h.http.records[A]['openAccessPdf'] = {'url':'https://example.org/a.pdf'}
+        self.h.import_ids(A)
+        inspection, _ = self.inspect()
+        def cancel(request):
+            self.h.service.cancel(self.h.service.active[self.h.id]['task']['id'])
+            return PDFResponse()
+        self.h.http.pdf_responses['https://example.org/a.pdf'] = cancel
+        task = self.h.run('export', {'inspectionId':inspection['id']})
+        self.assertEqual(task['status'], 'cancelled')
+        self.h.http.pdf_responses.clear()
+        self.h.http.calls.clear()
+        self.h.service.delete_history(inspection['id'])
+        resumed = self.h.service.resume(task['id'], background=False)
+        self.assertEqual(resumed['status'], 'completed', resumed['error'])
+        self.assertEqual(self.h.http.calls, [])
+
+    def test_new_preparation_queries_current_data_and_keeps_old_graph_immutable(self):
+        self.h.import_ids(A, B)
+        first, graph = self.inspect()
+        self.h.http.records[A]['references'] = []
+        self.h.http.records[B]['citations'] = []
+        self.h.http.calls.clear()
+        second, fresh = self.inspect()
+        self.assertNotEqual(first['id'], second['id'])
+        self.assertTrue(self.h.http.calls)
+        self.assertEqual(fresh['edges'], [])
+        self.assertEqual(self.h.service.inspection_graph(first['id']), graph)
+
+    def test_final_selection_excludes_changed_metadata_and_empty_graph_is_exportable(self):
+        self.h.http.records[A]['citationCount'] = 5
+        self.h.import_ids(A)
+        self.h.score_imported_for_export()
+        self.h.http.records[A]['citationCount'] = 0
+        task, graph = self.inspect(minCitations=1)
+        self.assertEqual(graph['papers'], [])
+        self.assertEqual(graph['edges'], [])
+        exported = self.h.run('export', {'inspectionId':task['id']})
+        self.assertEqual(exported['status'], 'completed', exported['error'])
+        self.assertEqual(exported['stats']['papers'], 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

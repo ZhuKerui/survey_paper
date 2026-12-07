@@ -1,4 +1,4 @@
-"""Paper Atlas v2: papers, API access, persistence and four independent workflows."""
+"""Paper Atlas v2: papers, API access, persistence and workspace workflows."""
 
 from .paper import Paper
 

@@ -31,6 +31,12 @@ class Response(io.BytesIO):
         super().__init__(json.dumps(data, ensure_ascii=False).encode())
 
 
+class PDFResponse(io.BytesIO):
+    def __init__(self, data=b'%PDF-1.7\nMock paper\n%%EOF\n', headers=None):
+        super().__init__(data)
+        self.headers = {'Content-Type':'application/pdf', 'Content-Length':str(len(data)), **(headers or {})}
+
+
 def chat_response(votes):
     return {'choices':[{'index':index, 'finish_reason':'stop' if type(vote) is bool else 'length',
                         'message':{'role':'assistant', 'content':json.dumps({'relevant':vote, 'reason':'模拟判断'})}}
@@ -62,7 +68,16 @@ class FakeHTTP:
         self.hook = None
         self.judgments = []
         self.judgment_votes = {}
+        self.pdf_calls, self.pdf_responses = [], {}
     def __call__(self, request, timeout=None):
+        if request.get_header('Accept') == 'application/pdf':
+            self.pdf_calls.append(request)
+            result = self.pdf_responses.get(request.full_url)
+            if isinstance(result, Exception):
+                raise result
+            if callable(result):
+                return result(request)
+            return PDFResponse() if result is None else result
         url = urlparse(request.full_url)
         params = {key:values[0] for key,values in parse_qs(url.query).items()}
         path = url.path.removeprefix('/graph/v1')

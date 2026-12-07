@@ -6,7 +6,7 @@ import sys
 import tempfile
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from tests_v2.support import APIClient, Clock, FakeHTTP, SemanticScholarLimiter, A, C, D, E, F, record
+from tests_v2.support import APIClient, Clock, FakeHTTP, SemanticScholarLimiter, A, B, C, D, E, F, record
 import app_v2
 
 
@@ -18,6 +18,8 @@ if __name__ == '__main__':
     root=Path(directory.name)
     http,clock=FakeHTTP(),Clock()
     http.records[A]['venue']='Conference on Agent Research'
+    http.records[A]['openAccessPdf']={'url':'https://publisher.example/a.pdf'}
+    http.records[B]['externalIds']={'ArXiv':'2501.12345'}
     http.records[D].update(abstract=None,publicationDate=None)
     http.related_overrides[(A,'citations',C)] = {'abstract':None}
     http.records[E]=record(E,references=[F])
@@ -41,6 +43,37 @@ if __name__ == '__main__':
         authors=[{'authorId':'zero','name':'Zero Citation Author'}, {'authorId':'high','name':'Last Author'}])
     http.records[D].update(venue='Journal of Agent Evaluation',
         authors=[{'authorId':'high','name':'Last Author'}])
+    # A larger, internally consistent citation graph for interactive acceptance.
+    demo_ids = ['6'*40, *(f'{index:040x}' for index in range(100,116))]
+    demo_edges = {(demo_ids[0],pid) for pid in demo_ids[1:]}
+    demo_edges.update((pid,demo_ids[index-1]) for index,pid in enumerate(demo_ids) if index>1)
+    demo_edges.update((pid,demo_ids[index-3]) for index,pid in enumerate(demo_ids) if index>3)
+    titles = ['Agent Research Atlas', 'Planning with Language Models', 'Memory for Autonomous Agents',
+              'Grounded Tool Use', 'Learning from Interaction', 'Tools <agent> & "memory" in practice',
+              'Evaluating Long-Horizon Tasks', 'Skill Discovery and Reuse', 'Reliable Agent Workflows',
+              'Multi-Agent Coordination', 'Verifiable Reasoning', 'Retrieval for Research',
+              'Agent Benchmarks', 'Environment Feedback', 'Human-Agent Collaboration',
+              'Scalable Literature Review', 'Generalization of Agent Skills']
+    for index,pid in enumerate(demo_ids):
+        http.records[pid] = record(pid, titles[index],
+            references=[b for a,b in sorted(demo_edges) if a==pid],
+            citations=[a for a,b in sorted(demo_edges) if b==pid],
+            publicationDate=f'{2020+index%7}-06-01', venue='Agent Research Conference',
+            authors=[{'authorId':None,'name':['Xiangyi Li','Alice Smith','Wei Chen','Mina Park'][index%4]}],
+            abstract=f'{titles[index]} studies how agents plan, use tools, and retain experience. '
+                     '本文比较可复用能力、环境反馈与研究任务中的泛化表现，并报告评估边界。',
+            openAccessPdf={'url':'https://publisher.example/atlas.pdf'} if index==0 else None,
+            externalIds={'ArXiv':'2501.12345'} if index==2 else {})
+    refresh_seed, later_citation = '7'*40, '8'*40
+    http.records[refresh_seed] = record(refresh_seed, 'Refreshable Seed')
+    http.records[later_citation] = record(later_citation, 'New Citing Paper')
+
+    def publish_citation(call):
+        if (call['path'] == '/paper/batch' and refresh_seed in call['payload']['ids']
+                and 'citations.abstract' in call['params']['fields']):
+            http.records[refresh_seed] = record(refresh_seed, 'Refreshable Seed', citations=[later_citation])
+
+    http.hook = publish_citation
     def client(store):
         return APIClient(store,SemanticScholarLimiter(root/'rate.sqlite3',clock=clock.time,sleep=clock.sleep),http,clock.sleep,clock=clock.time)
     server=app_v2.create_server(0,root/'v2.sqlite3',client)

@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -50,6 +51,21 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def send_export(self, path):
+        # PDF bundles can be large; stream them without loading the whole ZIP.
+        with path.open('rb') as source:
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/zip')
+            self.send_header('Content-Length', str(os.fstat(source.fileno()).st_size))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Content-Disposition', 'attachment; filename="paper-atlas-v2.zip"')
+            try:
+                self.end_headers()
+                shutil.copyfileobj(source, self.wfile, length=64 * 1024)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
     def _local(self):
         host = self.headers.get('Host', '')
         if host not in (f'localhost:{self.server.server_port}', f'127.0.0.1:{self.server.server_port}'):
@@ -64,7 +80,7 @@ class Handler(BaseHTTPRequestHandler):
             parsed = urlparse(self.path)
             query = {k:v[0] for k,v in parse_qs(parsed.query).items()}
             parts = parsed.path.strip('/').split('/')
-            if parsed.path in ('/', '/app.js', '/theme.js', '/style.css'):
+            if parsed.path in ('/', '/app.js', '/graph.js', '/theme.js', '/style.css'):
                 name = 'index.html' if parsed.path == '/' else parsed.path[1:]
                 mime = 'text/html; charset=utf-8' if name.endswith('html') else 'text/javascript; charset=utf-8' if name.endswith('js') else 'text/css; charset=utf-8'
                 return self.send((STATIC/name).read_bytes(), content_type=mime)
@@ -86,6 +102,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(self.service.store.get_task(parts[2], include_results=False))
             if len(parts) == 3 and parts[:2] == ['api', 'history']:
                 return self.send(self.service.store.get_task(parts[2]))
+            if len(parts) == 3 and parts[:2] == ['api', 'inspections']:
+                return self.send(self.service.inspection_graph(parts[2]))
             if len(parts) == 4 and parts[:2] == ['api', 'exports'] and parts[3] == 'snapshot':
                 task = self.service.store.get_task(parts[2], include_results=False)
                 snapshot = self.service.store.export_snapshot(task['id'], final=True)
@@ -96,7 +114,7 @@ class Handler(BaseHTTPRequestHandler):
                 task = self.service.store.get_task(parts[2], include_results=False)
                 if task['kind'] != 'export' or task['status'] != 'completed':
                     raise ValueError('导出尚未成功完成，不能下载未完成的文件。')
-                return self.send(self.service.export_path(parts[2]).read_bytes(), content_type='application/zip', filename='paper-atlas-v2.zip')
+                return self.send_export(self.service.export_path(parts[2]))
             return self.send({'error':'Not found'}, 404)
         except Exception as exc:
             self.send({'error':str(exc), **({'upstreamStatus':exc.status} if isinstance(exc, UpstreamError) else {})}, 400)
@@ -121,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(self.service.delete_workspace(workspace_id))
                 if action == 'prefilter':
                     return self.send(self.service.save_prefilter(workspace_id, body))
-                if action in ('import', 'discover', 'filter', 'export'):
+                if action in ('import', 'refresh', 'discover', 'filter', 'inspect', 'export'):
                     return self.send(self.service.start(workspace_id, action, body))
                 if action == 'resolve':
                     return self.send(self.service.resolve_import(workspace_id, body.get('rowId'), body.get('paperId'),

@@ -9,7 +9,7 @@ import time
 import uuid
 
 from .paper import Paper
-from .papers import prefilter_filters
+from .filters import prefilter_filters
 
 
 class Store:
@@ -108,9 +108,17 @@ class Store:
         return [{'id':task_id, 'kind':task.get('kind')} for task_id,_,task in tasks]
 
     def get_paper(self, workspace_id, paper_id):
+        return self.get_papers(workspace_id, [paper_id]).get(paper_id)
+
+    def get_papers(self, workspace_id, paper_ids):
+        papers = {}
         with self.connection() as connection:
-            row = connection.execute('SELECT value FROM papers WHERE workspace_id=? AND paper_id=?', (workspace_id, paper_id)).fetchone()
-        return Paper.from_dict(json.loads(row[0])) if row else None
+            for paper_id in paper_ids:
+                row = connection.execute('SELECT value FROM papers WHERE workspace_id=? AND paper_id=?',
+                                         (workspace_id, paper_id)).fetchone()
+                if row:
+                    papers[paper_id] = Paper.from_dict(json.loads(row[0]))
+        return papers
 
     def save_papers(self, workspace_id, papers):
         with self.lock, self.connection() as connection:

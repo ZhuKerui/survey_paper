@@ -113,7 +113,8 @@ class WorkflowTests(unittest.TestCase):
 
     def csvs(self, task, paper_file='papers_meta.csv'):
         with zipfile.ZipFile(self.h.service.export_path(task['id'])) as archive:
-            self.assertEqual(archive.namelist(),['papers.csv','papers_meta.csv','papers_download.json','citations.csv'])
+            self.assertEqual(archive.namelist()[:4],['papers.csv','papers_meta.csv','papers_download.json','citations.csv'])
+            self.assertTrue(all(name.startswith('papers/') and name.endswith('.pdf') for name in archive.namelist()[4:]))
             return tuple(list(csv.DictReader(io.StringIO(archive.read(name).decode('utf-8-sig'))))
                          for name in (paper_file,'citations.csv'))
 

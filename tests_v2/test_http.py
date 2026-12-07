@@ -60,6 +60,31 @@ class HTTPTests(unittest.TestCase):
     def imported(self):
         return self.task('import',{'papers':[{'title':'Paper A','paperId':A}]})
 
+    def test_inspection_graph_and_zip_are_separate_and_share_the_frozen_result(self):
+        self.http.records[A]['externalIds'] = {'ArXiv':'2501.12345'}
+        self.imported()
+        prepared = self.task('inspect')
+        self.assertEqual(prepared['status'], 'completed', prepared['error'])
+        self.assertEqual(self.http.pdf_calls, [])
+        self.assertEqual(self.request('/api/exports/'+prepared['id'], raw=True)[0], 400)
+        before = len(self.http.calls)
+        status, graph = self.request('/api/inspections/'+prepared['id'])
+        self.assertEqual(status, 200)
+        self.assertEqual([p['paperId'] for p in graph['papers']], [A])
+        self.assertEqual(graph['papers'][0]['pdfCandidates'][0]['source'], 'arxiv')
+        self.assertNotIn('inputPapers', graph)
+        self.assertEqual(len(self.http.calls), before)
+        exported = self.task('export', {'inspectionId':prepared['id'], 'paperIds':[B], 'relevanceThreshold':1})
+        self.assertEqual(exported['status'], 'completed', exported['error'])
+        self.assertEqual(len(self.http.calls), before)
+        self.assertEqual(len(self.http.pdf_calls), 1)
+        status, content = self.request('/api/exports/'+exported['id'], raw=True)
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            self.assertTrue(archive.read('papers/Paper A.pdf').startswith(b'%PDF-'))
+        self.assertEqual(self.request('/api/inspections/'+exported['id'])[0], 400)
+        self.assertEqual(self.request('/graph.js', raw=True)[0], 200)
+
     def test_pdf_links_round_trip_and_pdf_prefilter_limits_ai_and_export(self):
         self.http.records[A]['openAccessPdf'] = {'url':'https://example.org/a.pdf'}
         self.http.records[B]['openAccessPdf'] = {'url':'https://example.org/b.pdf'}
@@ -83,6 +108,13 @@ class HTTPTests(unittest.TestCase):
         frozen = self.request('/api/exports/'+exported['id']+'/snapshot')[1]
         self.assertTrue(frozen['params']['groups'][0]['requirePdf'])
         self.assertEqual({paper['paperId'] for paper in frozen['papers']}, {A, B})
+        self.assertEqual(exported['stats']['pdf'], {'available':2, 'downloaded':2, 'failed':0})
+        with patch.object(Path, 'read_bytes', side_effect=AssertionError('ZIP download must stream')):
+            status, content = self.request('/api/exports/'+exported['id'], raw=True)
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            self.assertTrue(archive.read('papers/Paper A.pdf').startswith(b'%PDF-'))
+            self.assertTrue(archive.read('papers/Paper B.pdf').startswith(b'%PDF-'))
 
     def test_pdf_candidates_are_computed_for_api_responses_without_persisting_or_querying(self):
         self.http.records[B].update(openAccessPdf=None, externalIds={'ArXiv':'2501.12345'})
@@ -112,6 +144,12 @@ class HTTPTests(unittest.TestCase):
         snapshot = self.request('/api/exports/'+exported['id']+'/snapshot')[1]
         self.assertEqual({paper['paperId'] for paper in snapshot['papers']}, {A, B, C})
         self.assertTrue(all('pdfCandidates' not in paper for paper in snapshot['papers']))
+        status, content = self.request('/api/exports/'+exported['id'], raw=True)
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            self.assertEqual({name for name in archive.namelist() if name.startswith('papers/')},
+                             {'papers/Paper B.pdf', 'papers/Paper C.pdf'})
+        self.assertEqual({r['source'] for r in snapshot['pdfDownloads']}, {'arxiv', 'acl'})
 
     def test_prefilter_endpoint_persists_conditions_and_limits_real_ai_task_scope(self):
         self.http.records[B]['citationCount']=10
@@ -547,4 +585,24 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.request('/api/tasks/'+task['id']+'/restore',{})[0],200)
         self.assertEqual(self.request('/api/tasks/'+task['id']+'/delete',{})[0],200)
         self.assertEqual(self.request('/api/history/'+task['id'])[0],400)
+
+    def test_structured_research_question_round_trip_and_label_stays_out_of_llm_context(self):
+        self.imported();self.task('discover')
+        question = {'title':'HTTP_LOCAL_LABEL_ONLY', 'summary':'研究长期记忆机制',
+                    'inclusionCriteria':'支持跨任务记忆', 'nonCoreCriteria':'不要求开源',
+                    'boundaryPrinciples':'不纳入单次任务上下文管理'}
+        task = self.task('filter', {'researchQuestion':question, 'query':'FORGED_QUERY', 'model':'M'})
+        self.assertEqual(task['status'], 'completed', task['error'])
+        history = self.request('/api/history/'+task['id'])[1]
+        self.assertEqual(history['params']['researchQuestion'], question)
+        self.assertTrue(all(r['assessment']['researchQuestion'] == question for r in history['results']))
+        for payload in self.http.judgments:
+            context = json.dumps(payload['messages'], ensure_ascii=False)
+            self.assertNotIn(question['title'], context)
+            self.assertNotIn('FORGED_QUERY', context)
+            self.assertIn(question['summary'], context)
+        before = self.request('/api/workspaces/'+self.id)[1]
+        self.assertEqual(self.request(f'/api/workspaces/{self.id}/filter', {
+            'researchQuestion':{'summary':' ', 'title':'不能替代核心问题'}, 'query':'Q', 'model':'M'})[0], 400)
+        self.assertEqual(self.request('/api/workspaces/'+self.id)[1], before)
 
