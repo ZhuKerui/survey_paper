@@ -4,10 +4,11 @@ const state = {workspace:null, tasks:[], active:null, starting:false, version:0,
   module:'import', discoveryVisible:100, deletingWorkspace:false, deleteWorkspaceId:null, workspaceRequest:false,
   prefilterList:'included', prefilterVisible:100, savingPrefilter:false, prefilterError:'', prefilterGroupIds:[], nextPrefilterGroupId:0,
   savingScope:false, scopeError:'', prefilterVenues:[], prefilterVenueCollection:null, prefilterVenueSelections:{},
-  inspection:null, inspectionLoading:null, inspectionError:'', graphView:null};
+  inspection:null, inspectionLoading:null, inspectionError:'', graphView:null,
+  extractInspectionId:'', codexStatus:null, checkingCodex:false};
 const statusNames = {running:'正在进行', cancelling:'正在取消', completed:'已完成', partial:'需要确认或存在失败', failed:'失败', cancelled:'已取消', interrupted:'已中断'};
-const kindNames = {import:'导入论文', refresh:'更新论文数据', discover:'搜索引用', filter:'AI 筛选', inspect:'补全引用图', export:'导出 ZIP'};
-const moduleNames = {import:'导入论文', discover:'搜索引用', prefilter:'预筛选', filter:'AI 筛选', export:'筛选结果查验'};
+const kindNames = {import:'导入论文', refresh:'更新论文数据', discover:'搜索引用', filter:'AI 筛选', inspect:'补全引用图', export:'导出 ZIP', extract:'文献抽取'};
+const moduleNames = {import:'导入论文', discover:'搜索引用', prefilter:'预筛选', filter:'AI 筛选', export:'筛选结果查验', extract:'系统文献回顾'};
 const taskModule = kind => ({refresh:'import', inspect:'export'})[kind] || kind;
 const fieldNames = {label:'简称', title:'标题', url:'链接', paperId:'paperId', abstract:'摘要', citationCount:'被引量', date:'论文日期', authors:'作者', venue:'发表来源（venue）'};
 const researchQuestionFields = [
@@ -54,6 +55,7 @@ function selectModule(kind, {updateHash=true, focus=false}={}) {
   if (focus) $(kind+'-tab').focus({preventScroll:true});
   if (resetScroll) window.scrollTo({top:tabTop,behavior:'instant'});
   if(kind==='export')state.graphView?.resize();
+  if(kind==='extract'&&!state.codexStatus)checkCodexStatus();
 }
 function renderModuleTabs() {
   const groups = lists(), criteria=appliedPrefilter(), labels = {
@@ -61,7 +63,8 @@ function renderModuleTabs() {
     discover:`${Object.values(state.workspace?.papers || {}).filter(p=>!p.imported).length} 篇发现`,
     prefilter:`${prefilterScope(criteria).filter(p=>!prefilterReasons(p,criteria).length).length} 篇保留`,
     filter:`${groups.scored.length} 篇已评分`,
-    export:taskFor('inspect')?.status === 'completed' ? `${taskFor('inspect').stats?.papers ?? 0} 篇可查验` : '尚未补全引用图'
+    export:taskFor('inspect')?.status === 'completed' ? `${taskFor('inspect').stats?.papers ?? 0} 篇可查验` : '尚未补全引用图',
+    extract:taskFor('extract') ? `${taskFor('extract').stats?.extracted ?? 0} 篇已抽取` : '尚未抽取'
   };
   for (const kind of Object.keys(moduleNames)) {
     const task = state.tasks.find(t=>taskModule(t.kind)===kind), needsAttention = task && task.status !== 'completed';
@@ -277,7 +280,12 @@ function filterCandidates() {
 function unresolved() { return (state.workspace?.imports || []).filter(row => !['resolved','ignored'].includes(row.status)); }
 function notice(message) { $('notice').textContent = message; }
 async function api(path, body) {
-  const response = await fetch(path, body === undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const options = body === undefined ? {} : {method:'POST',body};
+  if(body !== undefined && !(body instanceof FormData)){
+    options.headers={'Content-Type':'application/json'};
+    options.body=JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
   const value = await response.json();
   if (!response.ok) throw Error(value.error || '请求失败。');
   return value;
@@ -296,7 +304,9 @@ function meterText(task, now = Date.now()/1000) {
 function graphReport(task) {
   const s=task.stats?.graph;
   if(!s) return '';
-  return `<section class="metadata-report" aria-label="引用图补查结果"><strong>引用图补查${task.status==='completed'?'结果':'当前结果'} · ${s.strict?'严格分页补全':'默认批量模式'}</strong><p>分页补查请求 <b>${esc(s.requests)} 次</b> · 累计耗时 ${esc(Number(s.elapsedSeconds.toFixed(2)))} 秒</p><p>获得新边的论文 <b>${esc(s.papersWithNewEdges)} 篇</b> · 新增清单内引用边 <b>${esc(s.newInternalEdges)} 条</b></p><p>${s.strict?`已检查 ${esc(s.checkedPapers)} 篇需要分页验证的论文`:`跳过自动分页 ${esc(s.skippedDirections)} 个引用方向；缺失或完整性不确定的列表详见下方说明。`}</p><small>新增边以全部批量结果合并后的图为基准，两端均须在导出名单中，边全局去重。一篇补查返回至少一条此前没有的清单内边即计一篇；同一条边可由多篇补查发现。请求数包含重试；耗时包含分页期间的限速与重试等待。</small></section>`;
+  const skipped=(task.warnings||[]).filter(w=>w.kind==='graphExcluded');
+  const skippedReport=skipped.length?`<details><summary>已跳过 ${skipped.length} 篇论文（查看标题、paperId 和原因）</summary><ul>${skipped.map(w=>`<li>${esc(w.message)}<br><span class="paper-id">${esc(w.paperId)}</span></li>`).join('')}</ul></details>`:'';
+  return `<section class="metadata-report" aria-label="引用图补查结果"><strong>引用图补查${task.status==='completed'?'结果':'当前结果'} · ${s.strict?'严格分页补全':'默认批量模式'}</strong><p>分页补查请求 <b>${esc(s.requests)} 次</b> · 累计耗时 ${esc(Number(s.elapsedSeconds.toFixed(2)))} 秒</p><p>获得新边的论文 <b>${esc(s.papersWithNewEdges)} 篇</b> · 新增清单内引用边 <b>${esc(s.newInternalEdges)} 条</b></p><p>${s.strict?`已检查 ${esc(s.checkedPapers)} 篇需要分页验证的论文`:`跳过自动分页 ${esc(s.skippedDirections)} 个引用方向；缺失或完整性不确定的列表详见下方说明。`}</p>${skippedReport}<small>新增边以全部批量结果合并后的图为基准，两端均须在导出名单中，边全局去重。一篇补查返回至少一条此前没有的清单内边即计一篇；同一条边可由多篇补查发现。请求数包含重试；耗时包含分页期间的限速与重试等待。</small></section>`;
 }
 function authorReport(task) {
   const s = task.stats?.authors;
@@ -345,6 +355,55 @@ function renderInspection() {
   const running=taskFor('inspect')&&['running','cancelling'].includes(taskFor('inspect').status);
   $('inspection-status').textContent=running?'正在补全引用图；下方已有图仍为此前的查验结果。':state.inspectionLoading?'正在载入已保存的引用图…':state.inspectionError?'请重新载入引用图后导出。':!state.inspection?'先补全引用图，查验后再导出 ZIP。PDF 在导出 ZIP 时下载。':inspectionMatches()?'引用图已就绪。可查验论文与引用关系，再点击“导出 ZIP”下载清单和 PDF。':'当前条件与图中快照不同，请重新补全引用图后导出。';
 }
+async function checkCodexStatus() {
+  if(state.checkingCodex)return;
+  state.checkingCodex=true;
+  renderExtraction();
+  try { state.codexStatus=await api('/api/extractions/status'); }
+  catch(error) { state.codexStatus={ready:false,message:error.message}; }
+  finally { state.checkingCodex=false;renderExtraction(); }
+}
+function setExtractionInputs(params={}) {
+  state.extractInspectionId='';
+  $('extract-instruction-file').value='';
+  $('extract-model').value=params.model??'gpt-6.1-terra';
+  $('extract-effort').value=params.effort??'high';
+  $('extract-concurrency').value=String(params.concurrency??4);
+}
+function renderExtraction() {
+  const inspections=state.tasks.filter(task=>task.kind==='inspect'&&task.status==='completed');
+  const select=$('extract-inspection');
+  const selected=[state.extractInspectionId,state.inspection?.taskId,inspections[0]?.id]
+    .find(id=>inspections.some(task=>task.id===id));
+  select.innerHTML=inspections.length?inspections.map(task=>
+    `<option value="${esc(task.id)}">${esc(new Date(task.created*1000).toLocaleString())} · ${esc(task.stats?.papers??0)} 篇 · 阈值 ${esc(task.params.relevanceThreshold??0)}</option>`
+  ).join(''):'<option value="">请先在「筛选结果查验」补全引用图</option>';
+  select.value=selected||'';
+
+  const locked=busy()||!state.workspace;
+  const upload=$('extract-instruction-file');
+  for(const id of ['extract-instruction-file','extract-model','extract-effort','extract-concurrency'])$(id).disabled=locked;
+  select.disabled=locked||!inspections.length;
+  $('extract').disabled=locked||!selected||!upload.files.length||!state.codexStatus?.ready||state.checkingCodex;
+  $('extract-login-status').textContent=state.checkingCodex?'正在检查 Codex 登录…':state.codexStatus?.message||'待检查 Codex 登录状态。';
+  $('extract-check-login').disabled=state.checkingCodex;
+
+  const task=taskFor('extract'), download=$('download-extraction');
+  const savedName=task?.params?.instructionFile?.name;
+  $('extract-saved-file').hidden=!savedName;
+  $('extract-saved-file').textContent=savedName?`最近一次任务使用的说明文件为「${savedName}」。`:'';
+  const downloadable=task=>['completed','partial'].includes(task?.status);
+  const extractionUrl=id=>'/api/extractions/'+encodeURIComponent(id);
+  $('extract-empty').hidden=!!task;
+  download.hidden=!downloadable(task);
+  if(downloadable(task))download.href=extractionUrl(task.id);
+  else download.href='';
+  const previous=state.tasks.filter(item=>item.kind==='extract'&&item.id!==task?.id&&downloadable(item));
+  $('extraction-history').hidden=!previous.length;
+  $('extraction-history-list').innerHTML=previous.map(item=>
+    `<li><a href="${esc(extractionUrl(item.id))}">${esc(new Date(item.created*1000).toLocaleString())} · ${esc(item.stats?.extracted??0)} 篇已抽取 · 下载 JSON</a></li>`
+  ).join('');
+}
 function renderTasks() {
   renderModuleTabs();
   for (const kind of Object.keys(kindNames)) {
@@ -353,7 +412,8 @@ function renderTasks() {
     if (!task) continue;
     box.className = 'task' + (task.status === 'failed' ? ' error' : '');
     const running = ['running','cancelling'].includes(task.status);
-    box.innerHTML = `<div class="task-title"><strong>${esc(statusNames[task.status] || task.status)}</strong><small>${esc(kindNames[kind])}</small></div><div class="task-message">${esc(task.message || task.error)}</div><progress id="${kind}-bar" max="100" value="0" aria-label="${kindNames[kind]}进度"></progress><div id="${kind}-meter" class="meter-stats"></div>${task.error ? `<div class="warning">${esc(task.error)}</div>` : ''}<div class="task-actions">${running ? `<button class="secondary" data-cancel-task="${esc(task.id)}" ${task.status==='cancelling'?'disabled':''}>取消任务</button>` : ['failed','cancelled','interrupted','partial'].includes(task.status) ? `<button class="secondary" data-resume-task="${esc(task.id)}" ${busy()?'disabled':''}>继续 / 重试未完成部分</button>` : ''}</div>${['inspect','export'].includes(kind)?authorReport(task)+graphReport(task):''}${task.warnings?.length ? `<details><summary>数据缺失说明（${task.warnings.length} 条）</summary><ul>${task.warnings.slice(0,100).map(w => `<li>${esc(w.paperId)} · ${esc(w.message)}</li>`).join('')}</ul>${task.warnings.length>100?'<small>这里只展示前 100 条，完整记录保存在本地任务中。</small>':''}</details>`:''}`;
+    const warnings = (task.warnings || []).filter(w=>w.kind!=='graphExcluded');
+    box.innerHTML = `<div class="task-title"><strong>${esc(statusNames[task.status] || task.status)}</strong><small>${esc(kindNames[kind])}</small></div><div class="task-message">${esc(task.message || task.error)}</div><progress id="${kind}-bar" max="100" value="0" aria-label="${kindNames[kind]}进度"></progress><div id="${kind}-meter" class="meter-stats"></div>${task.error ? `<div class="warning">${esc(task.error)}</div>` : ''}<div class="task-actions">${running ? `<button class="secondary" data-cancel-task="${esc(task.id)}" ${task.status==='cancelling'?'disabled':''}>取消任务</button>` : ['failed','cancelled','interrupted','partial'].includes(task.status) ? `<button class="secondary" data-resume-task="${esc(task.id)}" ${busy()?'disabled':''}>继续 / 重试未完成部分</button>` : ''}</div>${['inspect','export'].includes(kind)?authorReport(task)+graphReport(task):''}${warnings.length ? `<details><summary>数据缺失说明（${warnings.length} 条）</summary><ul>${warnings.slice(0,100).map(w => `<li>${esc(w.paperId)} · ${esc(w.message)}</li>`).join('')}</ul>${warnings.length>100?'<small>这里只展示前 100 条，完整记录保存在本地任务中。</small>':''}</details>`:''}`;
   }
   $('export-empty').hidden = !!taskFor('export')||!!taskFor('inspect');
   paintMeters();
@@ -510,7 +570,7 @@ function render() {
   $('filter').disabled = busy() || !ready || !!prefilterMessage || !filterCandidates().length;
   for(const id of ['filter-title',...researchQuestionFields.map(([,id])=>id)])$(id).disabled=busy() || !state.workspace;
   renderImports(); renderDiscovery(); renderPrefilter(criteria,criteriaError,dirty); renderLibrary(); renderTasks();
-  renderInspection();
+  renderInspection(); renderExtraction();
   const exported = taskFor('export');
   $('download-export').hidden = exported?.status !== 'completed';
   $('download-snapshot').hidden = exported?.status !== 'completed' || !exported.snapshot;
@@ -551,6 +611,7 @@ async function openWorkspace(id) {
     state.workspace={...workspace,prefilter:criteria}; state.tasks=tasks; state.active=tasks.find(t=>['running','cancelling'].includes(t.status)) || null;
     const filter=tasks.find(t=>t.id===workspace.activeFilter) || tasks.find(t=>t.kind==='filter');
     setResearchQuestionInputs(filter?.params);
+    setExtractionInputs(tasks.find(t=>t.kind==='extract')?.params);
     state.starting=false; state.autoDownload=null; state.visible=100; state.list='scored'; state.discoveryVisible=100;
     $('discovery-search').value=''; $('title-search').value='';
     state.prefilterVisible=100;state.prefilterList='included';state.savingPrefilter=false;state.prefilterError='';$('prefilter-search').value='';
@@ -655,6 +716,23 @@ $('export').onclick=()=>{
 };
 $('inspection-select').onchange=()=>loadInspection($('inspection-select').value);
 $('retry-inspection').onclick=()=>loadInspection($('inspection-select').value);
+$('extract-check-login').onclick=checkCodexStatus;
+$('extract-inspection').onchange=()=>{state.extractInspectionId=$('extract-inspection').value;};
+$('extract-instruction-file').onchange=renderExtraction;
+$('extract-form').onsubmit=event=>{
+  event.preventDefault();
+  const file=$('extract-instruction-file').files[0];
+  if(!file)return notice('请上传任务说明文件。');
+  if(!/\.(pdf|md|txt)$/i.test(file.name))return notice('任务说明文件仅支持 PDF、Markdown（.md）和纯文本（.txt）。');
+  if(!file.size||file.size>20*1024*1024)return notice('任务说明文件不能为空或超过 20 MiB。');
+  const upload=new FormData();
+  upload.append('params',JSON.stringify({
+    inspectionId:$('extract-inspection').value,
+    model:$('extract-model').value.trim(),effort:$('extract-effort').value,concurrency:$('extract-concurrency').valueAsNumber
+  }));
+  upload.append('instructions',file);
+  return runAction('extract',upload);
+};
 $('relevance-threshold').oninput=render;
 const prefilterChanged=()=>{state.prefilterError='';state.prefilterVisible=100;render();};
 setPrefilterInputs(defaultPrefilter());
@@ -759,6 +837,7 @@ $('delete-workspace-form').onsubmit=async event=>{
     $('delete-workspace-dialog').close();state.deleteWorkspaceId=null;
     state.workspace=null;state.tasks=[];state.active=null;state.history=[];state.editId=null;
     state.inspection=null;state.inspectionLoading=null;state.inspectionError='';
+    setExtractionInputs();
     $('history-panel').hidden=true;$('history-list').innerHTML='';
     try{localStorage.removeItem('paper-atlas-v2-workspace');}catch{}
     render();

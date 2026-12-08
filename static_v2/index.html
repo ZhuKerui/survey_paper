@@ -17,6 +17,7 @@
     <button id="prefilter-tab" type="button" role="tab" data-module="prefilter" aria-controls="prefilter-module" aria-selected="false" tabindex="-1"><span class="tab-step">03</span><span>预筛选</span><small id="prefilter-tab-status">0 篇保留</small></button>
     <button id="filter-tab" type="button" role="tab" data-module="filter" aria-controls="filter-module" aria-selected="false" tabindex="-1"><span class="tab-step">04</span><span>AI 筛选</span><small id="filter-tab-status">0 篇已评分</small></button>
     <button id="export-tab" type="button" role="tab" data-module="export" aria-controls="export-module" aria-selected="false" tabindex="-1"><span class="tab-step">05</span><span>筛选结果查验</span><small id="export-tab-status">尚未补全引用图</small></button>
+    <button id="extract-tab" type="button" role="tab" data-module="extract" aria-controls="extract-module" aria-selected="false" tabindex="-1"><span class="tab-step">06</span><span>系统文献回顾</span><small id="extract-tab-status">尚未抽取</small></button>
   </div>
 
   <section id="import-module" class="module" role="tabpanel" aria-labelledby="import-tab" tabindex="0">
@@ -46,7 +47,7 @@
 
   <section id="discover-module" class="module" role="tabpanel" aria-labelledby="discover-tab" tabindex="0" hidden>
     <div class="module-heading"><span class="step">02</span><div><h2>搜索引用</h2><p>补齐每篇导入论文的参考文献和引用本文，收集、去重新论文及其元数据。</p></div></div>
-    <div class="module-controls"><h3 class="area-heading">引用搜索</h3><div class="action-row"><button id="discover">搜索 / 继续补全双向引用 ↗</button><small>收集双向引用、venue 和作者信息，再批量查询首末作者累计被引次数，每次任务直接请求 API。论文去重合并，未知字段保留为空；取消或重启后可继续。</small></div></div>
+    <div class="module-controls"><h3 class="area-heading">引用搜索</h3><div class="action-row"><button id="discover">搜索 / 继续补全双向引用 ↗</button><small>收集双向引用、BibTeX、venue 和作者信息，再批量查询首末作者累计被引次数，每次任务直接请求 API。论文去重合并，未知字段保留为空；取消或重启后可继续。</small></div></div>
     <div class="module-results"><h3 class="area-heading">搜索进度与结果</h3><div id="discover-task" class="task" hidden></div>
       <div class="library-heading"><h3>引用发现的论文</h3><input id="discovery-search" aria-label="查找引用发现的论文" placeholder="在发现结果中查找标题…"></div>
       <div id="discovery-info" class="meta"></div>
@@ -122,13 +123,40 @@
     <div id="export-filter-status" class="warning" role="status" aria-live="polite"></div>
     <label class="export-option"><input id="refresh-export-metadata" type="checkbox">补全引用图前刷新论文信息（较慢）</label><small>勾选后，先刷新 relevance 超过阈值的全部论文，再应用引用量、日期等条件；可找回被旧数据提前排除的论文。默认使用现有数据初筛。两种方式均冻结任务输入、最终名单及引用图，暂停期间的编辑不改变本次输入。</small>
     <label class="export-option"><input id="strict-pagination" type="checkbox">严格分页补全（较慢）</label><small>默认使用批量返回的双向关系，null、总数未知或计数差异会提示可能缺边，不自动逐篇补查。勾选后，对完整性不确定的列表逐篇分页验证；仍可能遇到数据源未提供关系。</small>
-    <p class="export-schema"><code>papers.csv</code>：简称、论文标题、paperId、abstract。<br><code>papers_meta.csv</code>：简称、论文标题、论文链接、paperId、citation number、date、relevance。<br><code>papers_download.json</code>：论文对象数组，每项包含简称、论文标题、论文链接、paperId、其他链接；其他链接为“来源名称 → 链接数组”的字典，收集 DOI、arXiv、PubMed、PMC、ACL、DBLP 和开放 PDF 等非 Semantic Scholar 地址；同一来源的多条链接均保留并去重，没有时为 {}。<br><code>citations.csv</code>：source、target，使用 paperId，表示 source 引用 target。<br><code>papers/简称.pdf</code>：自动尝试原始及推导 PDF 候选，每篇保存首个成功下载的文件；同名加序号。</p><small>导出前批量补齐入选论文的双向引用；只保留两端均在导出清单中的边。无 paperId 或出版方未提供的引用会明确报告。引用查询失败或取消时不生成 ZIP；PDF 下载失败会记录说明，仍保留论文清单和其它成功的 PDF。</small>
+    <p class="export-schema"><code>papers.csv</code>：简称、论文标题、paperId、abstract。<br><code>papers_meta.csv</code>：简称、论文标题、论文链接、paperId、citation number、date、relevance。<br><code>papers_download.json</code>：论文对象数组，每项包含简称、论文标题、论文链接、paperId、其他链接；其他链接为“来源名称 → 链接数组”的字典，收集 DOI、arXiv、PubMed、PMC、ACL、DBLP 和开放 PDF 等非 Semantic Scholar 地址；同一来源的多条链接均保留并去重，没有时为 {}。<br><code>citations.csv</code>：source、target，使用 paperId，表示 source 引用 target。<br><code>papers.bib</code> 汇总入选论文中可用的 BibTeX。<br><code>papers/简称.pdf</code>：自动尝试原始及推导 PDF 候选，每篇保存首个成功下载的文件；同名加序号。</p><small>导出前批量补齐入选论文的双向引用；只保留两端均在导出清单中的边。无 paperId 或出版方未提供的引用会明确报告。引用查询失败或取消时不生成 ZIP；PDF 下载失败会记录说明，仍保留论文清单和其它成功的 PDF。</small>
     <div class="action-row export-action"><button id="complete-graph">补全引用图</button><button id="export" class="secondary" disabled>导出 ZIP</button><strong id="export-count">0 篇论文</strong></div><p id="inspection-status" class="meta" role="status" aria-live="polite">先补全引用图，查验后再导出 ZIP。PDF 在导出 ZIP 时下载。</p></div>
     <div class="module-results"><h3 class="area-heading">查验与导出进度</h3><p id="export-empty" class="meta">尚无查验任务。设置条件后，点击“补全引用图”。</p><div id="inspect-task" class="task" hidden></div><div id="export-task" class="task" hidden></div>
       <div id="inspection-picker" class="inspection-picker" hidden><label>查看已补全的结果<select id="inspection-select" aria-label="选择查验结果"></select></label><p id="inspection-summary" class="meta"></p></div>
       <div id="inspection-error" class="warning" role="status"></div><button id="retry-inspection" class="secondary" hidden>重新载入引用图</button>
       <div id="citation-graph" class="citation-graph" hidden></div>
       <div class="action-row"><a id="download-export" class="button secondary" hidden>下载上次导出</a><a id="download-snapshot" class="button secondary" hidden target="_blank" rel="noopener noreferrer">查看导出快照 JSON</a></div><p id="last-export-filters" class="meta" hidden></p>
+    </div>
+  </section>
+
+  <section id="extract-module" class="module" role="tabpanel" aria-labelledby="extract-tab" tabindex="0" hidden>
+    <div class="module-heading"><span class="step">06</span><div><h2>系统文献回顾</h2><p>从已查验的论文中下载 PDF，使用 ChatGPT 登录的 Codex 逐篇抽取，汇总为 JSON。</p></div></div>
+    <div class="module-controls">
+      <div class="action-row"><p id="extract-login-status" class="meta" role="status">待检查 Codex 登录状态。</p><button id="extract-check-login" type="button" class="secondary">检查 Codex 登录</button></div>
+      <form id="extract-form" class="extract-form">
+        <label>查验结果<select id="extract-inspection" aria-describedby="extract-inspection-help" required></select></label>
+        <small id="extract-inspection-help">对所选查验结果的固定名单下载 PDF，只抽取成功取得 PDF 的论文。</small>
+        <label>Data extraction 任务说明文件<input id="extract-instruction-file" type="file" accept=".pdf,.md,.txt" required aria-describedby="extract-instructions-help"></label>
+        <small id="extract-instructions-help">支持 PDF、UTF-8 Markdown 和纯文本，最大 20 MiB。含图表的说明请上传 PDF。在文件中写明抽取字段和 JSON 格式。说明文件与论文内容会由 Codex 处理并使用你的账号额度。</small>
+        <div class="export-fields">
+          <label>Codex 模型 ID<input id="extract-model" value="gpt-6.1-terra" maxlength="100" required list="extract-models"><datalist id="extract-models"><option value="gpt-6.1-terra"><option value="gpt-6.2-sol"><option value="gpt-6.2-astra"><option value="gpt-6-luna"></datalist></label>
+          <label>思考强度<select id="extract-effort"><option>none</option><option>minimal</option><option>low</option><option>medium</option><option selected>high</option><option>xhigh</option><option>max</option><option>ultra</option></select></label>
+          <label>并行篇数<input id="extract-concurrency" type="number" min="1" max="16" step="1" value="4" required></label>
+        </div>
+        <div><button id="extract" type="submit" disabled>开始抽取</button></div>
+      </form>
+    </div>
+    <div class="module-results">
+      <h3 class="area-heading">抽取进度与结果</h3>
+      <p id="extract-empty" class="meta">当前工作区还没有抽取任务。</p>
+      <p id="extract-saved-file" class="meta" hidden></p>
+      <div id="extract-task" class="task" hidden></div>
+      <div class="action-row"><a id="download-extraction" class="button secondary" hidden>下载抽取汇总 JSON</a></div>
+      <details id="extraction-history" hidden><summary>以往的抽取汇总</summary><ul id="extraction-history-list"></ul></details>
     </div>
   </section>
   </div>

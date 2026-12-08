@@ -15,10 +15,11 @@ Paper Atlas v2 的 HTTP 入口为 `app_v2.py`。后端保持标准库实现，�
 | `paper_atlas_v2/filters.py` | 元数据条件组与导出阈值的类型校验、默认值及规范化 |
 | `paper_atlas_v2/exports.py` | 内部引用边、PDF 文件名及 CSV / JSON / ZIP 格式；不访问网络或数据库 |
 | `paper_atlas_v2/export_files.py` | 任务内 PDF 下载调度、完整文件校验与 ZIP 原子发布 |
-| `paper_atlas_v2/workflow.py` | 五步流程、任务调度、取消/恢复、历史、查验及导出快照冻结 |
+| `paper_atlas_v2/codex_agent.py` | 说明文件校验和准备、PDF 文本和页面准备、ChatGPT 登录、Codex CLI 调用与 JSON 校验 |
+| `paper_atlas_v2/workflow.py` | 工作区任务调度、取消与继续、查验和导出快照、文献抽取 |
 | `paper_atlas_v2/api.py` | Semantic Scholar / OpenAI 请求、批处理、分页、重试及导出 PDF 下载 |
 | `paper_atlas_v2/rate_limit.py` | Semantic Scholar 跨线程/进程限速及冷却 |
-| `paper_atlas_v2/storage.py` | SQLite 论文库、任务、历史、分页断点与导出快照 |
+| `paper_atlas_v2/storage.py` | SQLite 论文库、任务、说明文件、历史、分页断点与导出快照 |
 | `static_v2/` | 页面、共享表格、条件组、主题与交互逻辑 |
 | `static_v2/graph.js` | 查验快照的 Canvas 引用图、布局、缩放/拖动、列表及详情联动 |
 | `tests_v2/` | Python、HTTP、Node 前端及浏览器测试 |
@@ -42,5 +43,6 @@ Paper Atlas v2 的 HTTP 入口为 `app_v2.py`。后端保持标准库实现，�
 3. `inspection_graph()` 只读取快照，`static_v2/graph.js` 展示后端提供的真实边。
 4. 关联 `export` 使用选定查验快照的固定名单，由 `ExportFiles.download()` 下载 PDF；服务端冻结本次 PDF 结果后，`ExportFiles.package()` 校验并打包。
 5. 最终快照已存在时继续任务直接进入打包；任务内 PDF 缺失或损坏会失败，不重新查询或修改快照。
+6. `extract` 任务冻结所选查验名单和上传的说明文件，复用 `ExportFiles` 下载论文 PDF。每篇 PDF 由独立 Codex 进程按同一份说明抽取，结果按论文保存到任务结果表，由 HTTP 路由提供 JSON 汇总。
 
 旧客户端的直接导出仍在同一任务内完成收集、复核、下载和打包。详细兼容边界、分页断点与一致性规则见[SQLite 与任务一致性](contracts.md#sqlite-与任务一致性)。

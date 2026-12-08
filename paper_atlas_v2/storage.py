@@ -23,6 +23,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS papers (workspace_id TEXT NOT NULL, paper_id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(workspace_id,paper_id));
                 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, created REAL NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS task_results (task_id TEXT NOT NULL, paper_id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(task_id,paper_id));
+                CREATE TABLE IF NOT EXISTS extraction_files (task_id TEXT PRIMARY KEY, content BLOB NOT NULL);
                 DROP TABLE IF EXISTS cache;
                 DROP TABLE IF EXISTS cache_state;
                 DROP TABLE IF EXISTS field_queries;
@@ -100,7 +101,7 @@ class Store:
             if any(not deleted and task.get('status') in ('running', 'cancelling') for _,deleted,task in tasks):
                 raise ValueError('当前工作区有运行中任务，请先取消并等待任务结束后再删除。')
             for task_id,_,_ in tasks:
-                for table in ('task_results', 'graph_checkpoints', 'export_snapshots', 'export_papers'):
+                for table in ('task_results', 'graph_checkpoints', 'export_snapshots', 'export_papers', 'extraction_files'):
                     connection.execute(f'DELETE FROM {table} WHERE task_id=?', (task_id,))
                 connection.execute('DELETE FROM tasks WHERE id=?', (task_id,))
             connection.execute('DELETE FROM papers WHERE workspace_id=?', (workspace_id,))
@@ -134,10 +135,12 @@ class Store:
             self.save_papers(workspace_id, [paper])
             return result
 
-    def create_task(self, task, export_papers=None):
+    def create_task(self, task, export_papers=None, *, instruction_content=None):
         with self.connection() as connection:
             connection.execute('INSERT INTO tasks(id,created,value) VALUES (?,?,?)',
                                (task['id'], task['created'], json.dumps(task, ensure_ascii=False)))
+            if instruction_content is not None:
+                connection.execute('INSERT INTO extraction_files VALUES (?,?)', (task['id'], instruction_content))
             if export_papers is not None:
                 snapshot = {'formatVersion':1, 'taskId':task['id'], 'workspaceId':task['workspaceId'],
                             'createdAt':task['created'], 'params':task['params'],
@@ -146,6 +149,11 @@ class Store:
                                    (task['id'], json.dumps(snapshot, ensure_ascii=False)))
                 connection.executemany('INSERT INTO export_papers(task_id,paper_id,ordinal,value) VALUES (?,?,?,?)',
                     [(task['id'], p['paperId'], index, json.dumps(p, ensure_ascii=False)) for index,p in enumerate(export_papers)])
+
+    def extraction_file(self, task_id):
+        with self.connection() as connection:
+            row = connection.execute('SELECT content FROM extraction_files WHERE task_id=?', (task_id,)).fetchone()
+        return row[0] if row else None
 
     def save_task(self, task):
         with self.lock, self.connection() as connection:
@@ -173,6 +181,11 @@ class Store:
                                '(SELECT 1 FROM tasks WHERE id=? AND deleted=0)',
                                (task_id, paper_id, json.dumps(result, ensure_ascii=False), task_id))
 
+    def extraction_replies_with_error(self, task_id):
+        with self.connection() as connection:
+            return [json.loads(value) for value, in connection.execute(
+                'SELECT value FROM task_results WHERE task_id=? AND value LIKE ?', (task_id, '%"error":%'))]
+
     def list_tasks(self, workspace_id, filters_only=False):
         with self.connection() as connection:
             values = [json.loads(row[0]) for row in connection.execute('SELECT value FROM tasks WHERE deleted=0 ORDER BY created DESC')]
@@ -181,6 +194,7 @@ class Store:
     def delete_task(self, task_id):
         with self.lock, self.connection() as connection:
             connection.execute('UPDATE tasks SET deleted=1 WHERE id=?', (task_id,))
+            connection.execute('DELETE FROM extraction_files WHERE task_id=?', (task_id,))
 
     def interrupt_tasks(self):
         with self.lock, self.connection() as connection:

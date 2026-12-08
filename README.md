@@ -1,6 +1,6 @@
 # Paper Atlas v2 · 文献工作台
 
-按“导入论文 → 搜索引用 → 预筛选 → AI 筛选 → 筛选结果查验”组织的中文本地文献工作台，支持交互引用图和包含 PDF 的 ZIP 导出。
+中文本地文献工作台，支持从论文导入、引用发现和筛选，到交互引用图查验、ZIP 导出及系统文献回顾。
 
 ## 启动与配置
 
@@ -17,12 +17,13 @@ uv run --cache-dir .uv-cache python app_v2.py
 1. [导入论文、搜索引用与工作区操作](docs/workflow.md)：支持标题、标识符和 CSV 导入，发现一跳引用关系。
 2. [预筛选与 AI 筛选](docs/filtering.md)：按条件组筛选，保存研究问题与逐篇 relevance。
 3. [筛选结果查验](docs/workflow.md#5-筛选结果查验)：补全引用图，检查固定名单，再下载 PDF 并导出 ZIP。
+4. 在[系统文献回顾](docs/workflow.md#6-系统文献回顾)选择已完成的查验结果，用 ChatGPT 账号登录的 Codex 从 PDF 逐篇抽取并下载 JSON 汇总。
 
 “包括导入 paper”默认关闭，导入论文直接加入导出；开启后导入论文也需满足元数据条件和 AI 阈值。具体判定见[全局筛选范围](docs/filtering.md#全局筛选范围)。
 
 ## 导出格式
 
-ZIP 包含 `papers.csv`、`papers_meta.csv`、`papers_download.json`、`citations.csv`，以及成功下载的 `papers/简称.pdf`。列名、编码、引用方向、兼容导入和 PDF 下载结果见[导出格式](docs/export-format.md)。
+ZIP 包含 `papers.csv`、`papers_meta.csv`、`papers_download.json`、`citations.csv`、`papers.bib`，以及成功下载的 `papers/简称.pdf`。列名、编码、引用方向、BibTeX 和 PDF 下载结果见[导出格式](docs/export-format.md)。
 
 ## 数据保存
 

@@ -94,7 +94,7 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     };
     assert.equal(await page.locator('[role="tabpanel"]:visible').count(),1);
     assert.equal(await page.locator('#import-module').isVisible(),true);
-    assert.deepEqual(await page.locator('#module-tabs [data-module]').evaluateAll(nodes=>nodes.map(node=>node.dataset.module)),['import','discover','prefilter','filter','export']);
+    assert.deepEqual(await page.locator('#module-tabs [data-module]').evaluateAll(nodes=>nodes.map(node=>node.dataset.module)),['import','discover','prefilter','filter','export','extract']);
     assert.equal(await page.locator('#export-module #min-citations').count(),0);
     assert.equal(await page.locator('#prefilter-module #min-citations').count(),1);
     assert.equal(await page.locator('#include-imported').count(),1);
@@ -107,11 +107,13 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     await page.keyboard.press('Home');
     assert.equal(await page.locator('#paper-title').inputValue(),'保留未提交的标题');
     await page.keyboard.press('End');
+    assert.equal(await page.locator('#extract-tab').evaluate(el=>el===document.activeElement),true);
+    assert.equal(await page.locator('#extract').isEnabled(),false);
     await page.goBack();
     await page.waitForFunction(()=>state.module==='import');
-    await page.goForward();await page.waitForFunction(()=>state.module==='export');
-    await page.reload();await page.waitForFunction(()=>state.workspace&&state.module==='export');
-    assert.equal(await page.locator('#export-module').isVisible(),true);
+    await page.goForward();await page.waitForFunction(()=>state.module==='extract');
+    await page.reload();await page.waitForFunction(()=>state.workspace&&state.module==='extract');
+    assert.equal(await page.locator('#extract-module').isVisible(),true);
     await page.evaluate(()=>scrollTo({top:document.body.scrollHeight,behavior:'instant'}));
     await selectModule('filter');
     assert.equal(await page.evaluate(()=>document.getElementById('filter-module').getBoundingClientRect().top>=document.getElementById('module-tabs').getBoundingClientRect().bottom),true,'Switching from a long panel reveals the new module heading');
@@ -190,6 +192,7 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     assert.deepEqual(Object.fromEntries(pdfSnapshot.pdfDownloads.map(item=>[item.paperId,item.filename])),{[A]:'原始 A · 已补充.pdf',[B]:'原始 B.pdf'});
     assert.deepEqual(Object.fromEntries(pdfSnapshot.pdfDownloads.map(item=>[item.paperId,item.source])),{[A]:'semanticScholar',[B]:'arxiv'});
     assert.match(await page.locator('.export-schema').innerText(),/papers\/简称.pdf/);
+    assert.match(await page.locator('.export-schema').innerText(),/papers\.bib/);
 
     await selectModule('discover');
     await page.locator('#discover').click();
@@ -208,6 +211,7 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     assert.equal(await page.locator('#discovery-table-body tr').count(),2);
     assert.deepEqual(await page.locator('#discovery-table-wrap thead th').allTextContents(),await page.locator('#import-list thead th').allTextContents());
     const discoveredRow=page.locator('#discovery-table-body tr').filter({has:page.locator(`[data-edit="${C}"]`)});
+    assert.match(await page.evaluate(id=>state.workspace.papers[id].bibtex,C),/@inproceedings\{paperC,/);
     assert.equal(await discoveredRow.locator('.import-venue').innerText(),'Conference on Agent Memory');
     assert.match(await discoveredRow.innerText(),/Zero Citation Author.*累计被引：0.*Last Author.*累计被引：1000/s);
     assert.equal(await page.evaluate(id=>state.workspace.papers[id].firstAuthor.citationCount,C),0);
@@ -741,6 +745,7 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     await page.locator('#graph-labels').uncheck();await page.locator('#graph-labels').check();
     await page.locator('#citation-graph').screenshot({path:path.join(output,'citation-graph-dark-desktop.png')});
     await themeSwitch.uncheck();await page.locator('#citation-graph').screenshot({path:path.join(output,'citation-graph-light-desktop.png')});
+
     await themeSwitch.check();
     await page.setViewportSize({width:390,height:844});
     await page.waitForFunction(()=>state.graphView.width<400);
@@ -755,6 +760,61 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     await page.locator('#relevance-threshold').fill('0.5');
     assert.equal(await page.locator('#export').isDisabled(),true,'Changed conditions require graph preparation');
     await page.locator('#relevance-threshold').fill('0');
+    await page.setViewportSize({width:1440,height:1050});
+    await selectModule('extract');
+    await page.waitForFunction(()=>state.codexStatus?.ready);
+    assert.equal(await page.locator('#extract-inspection').inputValue(),originalGraphId);
+    assert.equal(await page.locator('#extract-model').inputValue(),'gpt-6.1-terra');
+    assert.equal(await page.locator('#extract-effort').inputValue(),'high');
+    assert.equal(await page.locator('#extract-concurrency').inputValue(),'4');
+    const instructions='# 抽取任务\n' + '返回含 study 与 sampleSize 的 JSON。缺失样本量设为 null。\n'.repeat(800);
+    const instructionFile='图表与字段说明.md';
+    assert.equal(await page.locator('#extract').isDisabled(),true);
+    await page.locator('#extract-instruction-file').setInputFiles({
+      name:instructionFile,mimeType:'text/markdown',buffer:Buffer.from(instructions)
+    });
+    await page.locator('#extract-model').fill('gpt-6.2-sol');
+    await page.locator('#extract-effort').selectOption('medium');
+    await page.locator('#extract-concurrency').fill('2');
+    await themeSwitch.check();
+    await page.locator('#extract').press('Enter');
+    const extraction=await waitTask('extract');
+    assert.equal(extraction.params.inspectionId,originalGraphId);
+    assert.equal(extraction.params.model,'gpt-6.2-sol');
+    assert.equal(extraction.params.effort,'medium');
+    assert.equal(extraction.params.concurrency,2);
+    assert.equal(extraction.params.instructionFile.name,instructionFile);
+    assert.equal(extraction.params.instructionFile.bytes,Buffer.byteLength(instructions));
+    assert.equal(extraction.params.instructions,undefined);
+    assert.equal(extraction.stats.extracted,2);
+    assert.equal(extraction.stats.skipped,15);
+    assert.equal(await page.evaluate(()=>state.tasks.some(task=>task.kind==='export')),false);
+    const [extractionDownload]=await Promise.all([
+      page.waitForEvent('download'),page.locator('#download-extraction').click()
+    ]);
+    assert.equal(extractionDownload.suggestedFilename(),'paper-atlas-extraction.json');
+    const extractionPath=path.join(output,extractionDownload.suggestedFilename());
+    await extractionDownload.saveAs(extractionPath);
+    const extractionResult=JSON.parse(await fs.readFile(extractionPath,'utf8'));
+    assert.equal(extractionResult.papers.length,17);
+    assert.deepEqual(extractionResult.params.instructionFile,extraction.params.instructionFile);
+    assert.deepEqual(extractionResult.papers.find(p=>p.paperId===origin).extraction,{study:'Agent Research Atlas',sampleSize:null});
+    assert.equal(extractionResult.papers.filter(p=>p.status==='noPdf').length,15);
+    await page.evaluate(()=>scrollTo({top:0,behavior:'instant'}));
+    await page.screenshot({path:path.join(output,'extraction-dark-desktop.png'),fullPage:true});
+    await page.setViewportSize({width:390,height:844});
+    await themeSwitch.uncheck();
+    await page.reload();
+    await page.waitForFunction(()=>state.workspace&&!state.workspaceRequest&&state.codexStatus?.ready);
+    assert.match(await page.locator('#extract-saved-file').innerText(),/图表与字段说明\.md/);
+    assert.equal(await page.locator('#extract-instruction-file').inputValue(),'');
+    assert.equal(await page.locator('#download-extraction').isVisible(),true);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true);
+    await page.evaluate(()=>scrollTo({top:0,behavior:'instant'}));
+    await page.screenshot({path:path.join(output,'extraction-light-mobile.png'),fullPage:true});
+    await themeSwitch.check();
+    await selectModule('export');
+
     await downloadPrepared('graph-inspected.zip');
     const linked=await page.evaluate(()=>state.tasks.find(task=>task.kind==='export'));
     assert.equal(linked.params.inspectionId,originalGraphId);
@@ -803,8 +863,42 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     await page.waitForFunction(()=>state.workspace?.name==='Refresh imported acceptance'&&!state.workspaceRequest);
     assert.equal(await page.locator('#import-table-body .numeric').innerText(),'1');
     assert.match(await page.locator('#refresh-task').innerText(),/已更新 1\/1 篇/);
+
+    await page.locator('#workspace-name').fill('Strict inspection skips unavailable paper');
+    await page.locator('#new-workspace').click();
+    await page.waitForFunction(()=>state.workspace?.name==='Strict inspection skips unavailable paper'&&!state.workspaceRequest);
+    await selectModule('import');
+    const missing='9'.repeat(40);
+    const strictCsv=`title,paperId\nUnavailable <Paper>,${missing}\nPaper E,${E}\nPaper F,${F}\n`;
+    await page.locator('#csv-file').setInputFiles({name:'strict-skip.csv',mimeType:'text/csv',buffer:Buffer.from(strictCsv)});
+    await page.locator('#import-csv').click();await waitTask('import');
+    await selectModule('export');
+    await page.locator('#strict-pagination').check();
+    const strictInspection=await prepareGraph();
+    assert.equal(strictInspection.stats.graph.requests,1);
+    assert.deepEqual(await page.evaluate(()=>state.inspection.papers.map(p=>p.paperId)),[E,F]);
+    assert.deepEqual(await page.evaluate(()=>state.inspection.edges),[{source:E,target:F}]);
+    const skipped=page.locator('#inspect-task').getByText(/已跳过 1 篇论文（查看标题/);
+    await skipped.press('Enter');
+    const report=page.locator('#inspect-task [aria-label="引用图补查结果"]');
+    assert.match(await report.innerText(),/Unavailable <Paper>.*Semantic Scholar 未返回/);
+    assert.ok((await report.innerText()).includes(missing));
+    await skipped.scrollIntoViewIfNeeded();
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390);
+    await page.screenshot({path:path.join(output,'strict-skip-mobile.png')});
+    await page.setViewportSize({width:1440,height:1050});
+    await themeSwitch.check();
+    await skipped.scrollIntoViewIfNeeded();
+    await page.screenshot({path:path.join(output,'strict-skip-desktop.png')});
+    await downloadPrepared('strict-skip.zip');
+    const strictExport=await page.evaluate(()=>state.tasks.find(task=>task.kind==='export'));
+    const strictSnapshot=await (await page.request.get(base+'/api/exports/'+strictExport.id+'/snapshot')).json();
+    assert.deepEqual(strictSnapshot.papers.map(p=>p.paperId),[E,F]);
+    const skippedDecision=strictSnapshot.decisions.find(d=>d.paperId===missing);
+    assert.equal(skippedDecision.selected,false);
+    assert.match(skippedDecision.reasons[0],/未返回该论文的引用数据/);
     assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({success:true,downloads:['seeds-only.zip','threshold-zero.zip','threshold-half.zip','batch-only.zip','strict-pagination.zip','imports-checked.zip','imports-unchecked.zip','metadata-allow-empty-date.zip','metadata-require-date.zip','last-author-threshold.zip','last-author-zero.zip','refreshed-snapshot.zip','prefilter-groups.zip','venue-filter.zip','graph-inspected.zip'],output,
-      checks:'Imported-data refresh and newly citing paper → separate graph preparation and ZIP export → canvas zoom/pan/node drag/keyboard → linked list and details → safe titles → neighbors/search → frozen snapshot/reload/history → empty graph → light/dark and 390px layout; original workflow retained'}));
+    console.log(JSON.stringify({success:true,downloads:['seeds-only.zip','threshold-zero.zip','threshold-half.zip','batch-only.zip','strict-pagination.zip','imports-checked.zip','imports-unchecked.zip','metadata-allow-empty-date.zip','metadata-require-date.zip','last-author-threshold.zip','last-author-zero.zip','refreshed-snapshot.zip','prefilter-groups.zip','venue-filter.zip','graph-inspected.zip','strict-skip.zip','paper-atlas-extraction.json'],output,
+      checks:'Codex extraction from an inspection without ZIP export → JSON download and reload → strict inspection skips unavailable papers → imported-data refresh → separate graph preparation and ZIP export → graph interactions → frozen snapshot/history → empty graph → light/dark and 390px layout'}));
   }finally{if(browser)await browser.close();if(fixture)fixture.kill('SIGINT');}
 })().catch(error=>{console.error(error);process.exitCode=1});

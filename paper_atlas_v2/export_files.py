@@ -27,7 +27,7 @@ class ExportFiles:
                 digest.update(chunk)
         return digest.hexdigest() == result.get('sha256')
 
-    def download(self, ctx, papers):
+    def download(self, ctx, papers, *, already_processed=()):
         names = pdf_filenames(papers)
         targets = [(paper, candidates) for paper in papers if (candidates := paper.pdf_candidates)]
         saved = {r['paperId']:r for r in self.store.get_task(ctx.task['id'])['results']
@@ -35,16 +35,22 @@ class ExportFiles:
         directory = self.pdf_dir(ctx.task['id'])
         if targets:
             directory.mkdir(parents=True, exist_ok=True)
-        ctx.plan(ctx.task['progress']['done'] + len(targets) + 1, '项')
+        pending = sum(paper.paper_id not in already_processed for paper, _ in targets)
+        ctx.plan(ctx.task['progress']['done'] + pending + 1, '项')
         results = []
         # Rebuild PDF warnings from this pass, retaining unrelated graph warnings.
         ctx.task['warnings'] = [w for w in ctx.task['warnings'] if w['kind'] != 'pdf']
-        for index, (paper, candidates) in enumerate(targets, 1):
+        index = 0
+        for paper, candidates in targets:
             ctx.check()
+            if paper.paper_id in already_processed:
+                results.append(saved[paper.paper_id])
+                continue
+            index += 1
             filename = names[paper.paper_id]
             path = directory / filename
             result = saved.get(paper.paper_id)
-            ctx.status(f'正在下载 PDF（{index}/{len(targets)}）· {paper.label or paper.paper_id}')
+            ctx.status(f'正在下载 PDF（{index}/{pending}）· {paper.label or paper.paper_id}')
             if not (result and result.get('status') == 'downloaded' and result.get('filename') == filename
                     and any(c['url'] == result.get('url') for c in candidates)
                     and self.pdf_matches(path, result, ctx)):
@@ -65,8 +71,9 @@ class ExportFiles:
                 self.store.save_result(ctx.task['id'], '__pdf__' + paper.paper_id, result)
             results.append(result)
             if result['status'] == 'failed':
+                destination = 'ZIP 中未包含该论文的 PDF' if ctx.task['kind'] == 'export' else '无法抽取该论文'
                 ctx.warning(paper.paper_id, f'PDF 下载失败（{paper.label or paper.paper_id}），已尝试全部候选，'
-                            f'ZIP 中未包含该论文的 PDF：{result["message"]}', 'pdf')
+                            f'{destination}：{result["message"]}', 'pdf')
             ctx.step()
         downloaded = sum(r['status'] == 'downloaded' for r in results)
         ctx.task.setdefault('stats', {})['pdf'] = {'available':len(targets), 'downloaded':downloaded,
@@ -98,7 +105,7 @@ class ExportFiles:
         ctx.task['stats'].update(papers=len(selected), edges=edges, warnings=len(ctx.task['warnings']),
                                  excludedAfterRefresh=len(frozen['inputPapers'])-len(selected))
         ctx.step()
-        extra = f'冻结范围中，{len(frozen["inputPapers"])-len(selected)} 篇不满足筛选条件。' if len(selected) < len(frozen['inputPapers']) else ''
+        extra = f'冻结范围中，{len(frozen["inputPapers"])-len(selected)} 篇未入选。' if len(selected) < len(frozen['inputPapers']) else ''
         failed = frozen['stats'].get('pdf', {}).get('failed', 0)
         pdf_message = f'已下载 {len(pdf_files)} 份 PDF' + (f'，{failed} 篇下载失败，详见数据缺失说明' if failed else '')
         ctx.status(f'已准备 {len(selected)} 篇论文、{edges} 条引用关系，{pdf_message}，已保存导出快照。'+extra)

@@ -62,7 +62,16 @@ class HTTPTests(unittest.TestCase):
 
     def test_inspection_graph_and_zip_are_separate_and_share_the_frozen_result(self):
         self.http.records[A]['externalIds'] = {'ArXiv':'2501.12345'}
-        self.imported()
+        bibtex = '@article{author2025,\n title = {论文 A}\n}\n'
+        self.http.records[A]['citationStyles'] = {'bibtex':bibtex}
+        imported = self.task('import', {'papers':[{'title':'Paper A'}]})
+        self.assertEqual(imported['status'], 'completed', imported['error'])
+        search = self.http.calls[0]
+        self.assertEqual(search['path'], '/paper/search')
+        self.assertIn('citationStyles', search['params']['fields'].split(','))
+        self.assertEqual(self.request('/api/workspaces/'+self.id)[1]['papers'][A]['bibtex'], bibtex)
+        # An incomplete upstream response must preserve the imported entry in the snapshot.
+        self.http.records[A]['citationStyles'] = {'bibtex':None}
         prepared = self.task('inspect')
         self.assertEqual(prepared['status'], 'completed', prepared['error'])
         self.assertEqual(self.http.pdf_calls, [])
@@ -74,6 +83,9 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(graph['papers'][0]['pdfCandidates'][0]['source'], 'arxiv')
         self.assertNotIn('inputPapers', graph)
         self.assertEqual(len(self.http.calls), before)
+        store = self.server.service.store
+        live = store.get_paper(self.id, A)
+        store.save_papers(self.id, [live.with_metadata({'citationStyles':{'bibtex':'@misc{new, title={New}}'}})])
         exported = self.task('export', {'inspectionId':prepared['id'], 'paperIds':[B], 'relevanceThreshold':1})
         self.assertEqual(exported['status'], 'completed', exported['error'])
         self.assertEqual(len(self.http.calls), before)
@@ -82,6 +94,7 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(status, 200)
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
             self.assertTrue(archive.read('papers/Paper A.pdf').startswith(b'%PDF-'))
+            self.assertEqual(archive.read('papers.bib').decode('utf-8'), bibtex)
         self.assertEqual(self.request('/api/inspections/'+exported['id'])[0], 400)
         self.assertEqual(self.request('/graph.js', raw=True)[0], 200)
 
@@ -353,7 +366,7 @@ class HTTPTests(unittest.TestCase):
         status,content=self.request('/api/exports/'+exported['id'],raw=True)
         self.assertEqual(status,200)
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            self.assertEqual(archive.namelist(),['papers.csv','papers_meta.csv','papers_download.json','citations.csv'])
+            self.assertEqual(archive.namelist(),['papers.csv','papers_meta.csv','papers_download.json','citations.csv','papers.bib'])
             self.assertIn(A.encode(),archive.read('papers.csv'))
             self.assertIn(b'100%',archive.read('papers_meta.csv'))
             papers = list(csv.DictReader(io.StringIO(archive.read('papers.csv').decode('utf-8-sig'))))

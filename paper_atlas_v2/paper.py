@@ -61,6 +61,7 @@ class Paper(dict[str, Any]):
     title = _Field[str]('title', '')
     url = _Field[str]('url', '')
     abstract = _Field[str | None]('abstract', '')
+    bibtex = _Field[str | None]('bibtex', None)
     citation_count = _Field[int | None]('citationCount', None)
     reference_count = _Field[int | None]('referenceCount', None)
     date = _Field[str | None]('date', '')
@@ -119,6 +120,12 @@ class Paper(dict[str, Any]):
                         value = max(value, result[key])
                 if value is not None and value != '' and not (isinstance(value, str) and not value.strip()):
                     result[key] = value
+            styles = record.get('citationStyles')
+            upstream_bibtex = styles.get('bibtex') if isinstance(styles, Mapping) else None
+            for bibtex in (upstream_bibtex, record.get('bibtex')):
+                if isinstance(bibtex, str) and bibtex.strip():
+                    result['bibtex'] = bibtex
+                    break
             for key in ('externalIds', 'openAccessPdf'):
                 value = record.get(key)
                 if isinstance(value, dict):
@@ -155,10 +162,11 @@ class Paper(dict[str, Any]):
         paper.date = max(dates, default='')
         paper.label = paper.label or paper.title or paper_id
         paper.url = paper.url or 'https://www.semanticscholar.org/paper/' + paper_id
-        links = cls.merge_metadata(old, record, supplied)
-        paper.external_ids = links.get('externalIds', {})
-        paper.open_access_pdf = links.get('openAccessPdf')
-        paper.other_links = links['otherLinks']
+        metadata = cls.merge_metadata(old, record, supplied)
+        paper.bibtex = metadata.get('bibtex')
+        paper.external_ids = metadata.get('externalIds', {})
+        paper.open_access_pdf = metadata.get('openAccessPdf')
+        paper.other_links = metadata['otherLinks']
         paper.set_authors(record.get('authors', old.get('authors')))
         paper.imported = bool(imported or old.get('imported'))
         paper.setdefault('references', None)

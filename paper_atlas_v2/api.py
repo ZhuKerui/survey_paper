@@ -17,7 +17,8 @@ from .paper import Paper
 from .links import http_url
 
 S2 = 'https://api.semanticscholar.org/graph/v1'
-METADATA_FIELDS = 'paperId,title,url,abstract,citationCount,referenceCount,publicationDate,venue,externalIds,openAccessPdf,authors'
+METADATA_FIELDS = ('paperId,title,url,abstract,citationCount,referenceCount,publicationDate,venue,'
+                   'externalIds,openAccessPdf,authors,citationStyles')
 GRAPH_FIELDS = METADATA_FIELDS + ',references.paperId,citations.paperId'
 DISCOVERY_GRAPH_FIELDS = METADATA_FIELDS + ',' + ','.join(
     kind + '.' + field for kind in ('references', 'citations') for field in METADATA_FIELDS.split(','))
@@ -337,7 +338,7 @@ class APIClient:
             directions[kind] = completed
 
     def graphs(self, papers, use_batch, context=None, on_paper=None, include_metadata=False,
-               strict_pagination=True, metrics=None, on_missing=None):
+               strict_pagination=True, metrics=None, on_missing=None, on_mismatch=None):
         """Fetch fresh graphs, resuming only checkpoints owned by this task."""
         collected, pending, output = {}, [], {}
         task_id = getattr(context, 'task', {}).get('id')
@@ -380,11 +381,12 @@ class APIClient:
                 records = [self.s2('/paper/' + quote(group[0]['paperId'], safe=''), {'fields':fields}, context=context)]
             for original, record in zip(group, records):
                 paper_id = original['paperId']
-                if record is None and on_missing:
-                    on_missing(paper_id)
-                    continue
                 if not isinstance(record, dict) or record.get('paperId') != paper_id:
-                    raise ValueError(f'未取得论文 {paper_id} 的有效引用数据。')
+                    handle = on_missing if record is None else on_mismatch
+                    if handle is None:
+                        raise ValueError(f'未取得论文 {paper_id} 的有效引用数据。')
+                    handle(paper_id)
+                    continue
                 self._validate_record(record)
                 metadata = {k:v for k,v in record.items() if k not in ('references', 'citations')}
                 directions = collected[paper_id]

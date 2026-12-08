@@ -7,7 +7,21 @@ import tempfile
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from tests_v2.support import APIClient, Clock, FakeHTTP, SemanticScholarLimiter, A, B, C, D, E, F, record
+from paper_atlas_v2.codex_agent import CodexAgent
 import app_v2
+
+
+class PreviewCodex(CodexAgent):
+    def status(self):
+        return {'ready':True, 'message':'已使用 ChatGPT 登录 Codex（模拟）。'}
+
+    def extract(self, path, paper, params, ctx, *, instruction_directory=None):
+        ctx.check()
+        if not path.read_bytes().startswith(b'%PDF-'):
+            raise ValueError('PDF 无法读取。')
+        if instruction_directory is not None and not any(instruction_directory.iterdir()):
+            raise ValueError('任务说明文件无法读取。')
+        return {'study':paper.title, 'sampleSize':None}
 
 
 if __name__ == '__main__':
@@ -19,6 +33,7 @@ if __name__ == '__main__':
     http,clock=FakeHTTP(),Clock()
     http.records[A]['venue']='Conference on Agent Research'
     http.records[A]['openAccessPdf']={'url':'https://publisher.example/a.pdf'}
+    http.records[A]['citationStyles']={'bibtex':'@inproceedings{paperA, title = {Paper A}}'}
     http.records[B]['externalIds']={'ArXiv':'2501.12345'}
     http.records[D].update(abstract=None,publicationDate=None)
     http.related_overrides[(A,'citations',C)] = {'abstract':None}
@@ -40,6 +55,7 @@ if __name__ == '__main__':
     http.authors = {identifier:{'authorId':identifier,'name':'Last Author','citationCount':count}
                     for identifier,count in (('high',1000),('low',999),('zero',0))}
     http.records[C].update(venue='Conference on Agent Memory',
+        citationStyles={'bibtex':'@inproceedings{paperC, title = {Paper C}}'},
         authors=[{'authorId':'zero','name':'Zero Citation Author'}, {'authorId':'high','name':'Last Author'}])
     http.records[D].update(venue='Journal of Agent Evaluation',
         authors=[{'authorId':'high','name':'Last Author'}])
@@ -64,19 +80,24 @@ if __name__ == '__main__':
                      '本文比较可复用能力、环境反馈与研究任务中的泛化表现，并报告评估边界。',
             openAccessPdf={'url':'https://publisher.example/atlas.pdf'} if index==0 else None,
             externalIds={'ArXiv':'2501.12345'} if index==2 else {})
-    refresh_seed, later_citation = '7'*40, '8'*40
+    refresh_seed, later_citation, missing_seed = '7'*40, '8'*40, '9'*40
     http.records[refresh_seed] = record(refresh_seed, 'Refreshable Seed')
     http.records[later_citation] = record(later_citation, 'New Citing Paper')
+    http.records[missing_seed] = record(missing_seed, 'Unavailable <Paper>')
 
-    def publish_citation(call):
-        if (call['path'] == '/paper/batch' and refresh_seed in call['payload']['ids']
-                and 'citations.abstract' in call['params']['fields']):
+    def simulate_changes(call):
+        if call['path'] != '/paper/batch':
+            return
+        ids, fields = call['payload']['ids'], call['params']['fields']
+        if refresh_seed in ids and 'citations.abstract' in fields:
             http.records[refresh_seed] = record(refresh_seed, 'Refreshable Seed', citations=[later_citation])
+        if missing_seed in ids and 'references.paperId' in fields:
+            http.records.pop(missing_seed, None)
 
-    http.hook = publish_citation
+    http.hook = simulate_changes
     def client(store):
         return APIClient(store,SemanticScholarLimiter(root/'rate.sqlite3',clock=clock.time,sleep=clock.sleep),http,clock.sleep,clock=clock.time)
-    server=app_v2.create_server(0,root/'v2.sqlite3',client)
+    server=app_v2.create_server(0,root/'v2.sqlite3',client,agent=PreviewCodex())
     print(json.dumps({'url':f'http://127.0.0.1:{server.server_port}','storage':str(root)}),flush=True)
     try:server.serve_forever()
     except KeyboardInterrupt:pass

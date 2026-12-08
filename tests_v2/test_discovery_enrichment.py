@@ -37,6 +37,10 @@ class DiscoveryEnrichmentTests(unittest.TestCase):
         self.metrics(shared=1000, zero=0, middle=999999)
         self.h.http.records[B]['venue'] = 'ACL'
         self.h.http.records[C]['venue'] = 'ICLR'
+        reference_bibtex = '@inproceedings{reference, title={Paper B}}'
+        citation_bibtex = '@inproceedings{citation, title={Paper C}}'
+        self.h.http.records[B]['citationStyles'] = {'bibtex':reference_bibtex}
+        self.h.http.records[C]['citationStyles'] = {'bibtex':citation_bibtex}
         self.h.import_ids(A)
         self.h.http.calls.clear()
         task = self.h.run('discover')
@@ -44,9 +48,12 @@ class DiscoveryEnrichmentTests(unittest.TestCase):
         self.assertEqual([c['payload']['ids'] for c in self.author_calls()], [['zero', 'shared']])
         self.assertEqual([c['path'] for c in self.h.http.calls], ['/paper/'+A, '/author/batch'])
         fields = self.h.http.calls[0]['params']['fields'].split(',')
-        self.assertTrue({'references.venue', 'citations.venue', 'references.authors', 'citations.authors'} <= set(fields))
+        self.assertTrue({'references.venue', 'citations.venue', 'references.authors', 'citations.authors',
+                         'references.citationStyles', 'citations.citationStyles'} <= set(fields))
         self.restart()
         papers = self.h.get()['papers']
+        self.assertEqual(papers[B].bibtex, reference_bibtex)
+        self.assertEqual(papers[C].bibtex, citation_bibtex)
         self.assertEqual(papers[B].venue, 'ACL')
         self.assertEqual(papers[B].first_author['citationCount'], 0)
         self.assertEqual(papers[B].last_author['citationCount'], 1000)
@@ -194,7 +201,10 @@ class DiscoveryEnrichmentTests(unittest.TestCase):
         self.authors(B, 'first', 'last')
         self.metrics(first=10, last=20)
         self.h.http.records[B]['venue'] = 'ACL'
-        self.h.http.related_overrides[(A, 'citations', B)] = {'authors':None, 'venue':None}
+        bibtex = '@article{reference, title={Paper B}}'
+        self.h.http.records[B]['citationStyles'] = {'bibtex':bibtex}
+        self.h.http.related_overrides[(A, 'citations', B)] = {'authors':None, 'venue':None,
+                                                              'citationStyles':{'bibtex':'  '}}
         self.h.import_ids(A)
         with patch.object(self.h.client, 'metadata', side_effect=AssertionError('No metadata refetch')):
             task = self.h.run('discover')
@@ -203,4 +213,5 @@ class DiscoveryEnrichmentTests(unittest.TestCase):
         self.assertEqual(paper.first_author['citationCount'], 10)
         self.assertEqual(paper.last_author['citationCount'], 20)
         self.assertEqual(paper.venue, 'ACL')
+        self.assertEqual(paper.bibtex, bibtex)
         self.assertEqual(len(paper.sources), 2)

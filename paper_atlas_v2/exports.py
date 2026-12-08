@@ -1,4 +1,4 @@
-"""Build portable paper filenames and consistent CSV/JSON/ZIP exports."""
+"""Build portable paper filenames and consistent CSV/JSON/BibTeX exports in a ZIP."""
 import csv
 import io
 import json
@@ -11,6 +11,8 @@ from .links import download_links
 
 HEADERS = ['简称', '论文标题', 'paperId', 'abstract']
 META_HEADERS = ['简称', '论文标题', '论文链接', 'paperId', 'citation number', 'date', 'relevance']
+BIBTEX_HEADER = re.compile(
+    r'^@(?P<kind>[a-zA-Z][\w-]*|\[[^\]\r\n]*\])\s*[{(]\s*(?P<key>[^\s,{}()"#%=]+)\s*,')
 
 
 def csv_text(rows):
@@ -56,6 +58,38 @@ def pdf_filenames(papers):
     return names
 
 
+def bibtex_text(papers):
+    """Combine upstream entries and resolve key collisions in the export only."""
+    entries = []
+    for paper in papers:
+        bibtex = paper.bibtex
+        if not isinstance(bibtex, str):
+            continue
+        entry = bibtex.strip()
+        header = BIBTEX_HEADER.match(entry)
+        if header and header['kind'].lower() not in ('comment', 'preamble', 'string'):
+            entries.append((entry, header))
+
+    reserved_keys = {header['key'].casefold() for _, header in entries}
+    next_suffix, output = {}, []
+    for entry, header in entries:
+        key = header['key']
+        folded_key = key.casefold()
+        suffix = next_suffix.get(folded_key)
+        if suffix is not None:
+            while f'{key}-{suffix}'.casefold() in reserved_keys:
+                suffix += 1
+            key = f'{key}-{suffix}'
+            reserved_keys.add(key.casefold())
+            entry = entry[:header.start('key')] + key + entry[header.end('key'):]
+        next_suffix[folded_key] = 2 if suffix is None else suffix + 1
+        # Semantic Scholar can put a list of publication types in the entry header.
+        if header['kind'].startswith('[') or header['kind'] == 'None':
+            entry = entry[:header.start('kind')] + 'misc' + entry[header.end('kind'):]
+        output.append(entry)
+    return '\n\n'.join(output) + '\n' if output else ''
+
+
 def export_bundle(papers, filters=None, pdf_files=None, output=None):
     papers = [Paper.coerce(p) for p in papers]
     if len({p.paper_id for p in papers}) != len(papers):
@@ -77,6 +111,7 @@ def export_bundle(papers, filters=None, pdf_files=None, output=None):
         archive.writestr('papers_meta.csv', csv_text(meta_rows).encode('utf-8'))
         archive.writestr('papers_download.json', (json.dumps(downloads, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
         archive.writestr('citations.csv', csv_text([['source', 'target'], *sorted(edges)]).encode('utf-8'))
+        archive.writestr('papers.bib', bibtex_text(papers).encode('utf-8'))
         for filename, path in (pdf_files or {}).items():
             archive.write(path, 'papers/' + filename)
     return buffer.getvalue() if buffer is not None else None, len(edges)

@@ -113,8 +113,8 @@ class WorkflowTests(unittest.TestCase):
 
     def csvs(self, task, paper_file='papers_meta.csv'):
         with zipfile.ZipFile(self.h.service.export_path(task['id'])) as archive:
-            self.assertEqual(archive.namelist()[:4],['papers.csv','papers_meta.csv','papers_download.json','citations.csv'])
-            self.assertTrue(all(name.startswith('papers/') and name.endswith('.pdf') for name in archive.namelist()[4:]))
+            self.assertEqual(archive.namelist()[:5],['papers.csv','papers_meta.csv','papers_download.json','citations.csv','papers.bib'])
+            self.assertTrue(all(name.startswith('papers/') and name.endswith('.pdf') for name in archive.namelist()[5:]))
             return tuple(list(csv.DictReader(io.StringIO(archive.read(name).decode('utf-8-sig'))))
                          for name in (paper_file,'citations.csv'))
 
@@ -165,7 +165,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('references',self.h.http.calls[0]['params']['fields'])
 
     def test_ambiguous_titles_need_confirmation_and_cannot_be_silently_exported(self):
-        self.h.http.search_results['Ambiguous']=[record(A,'Ambiguous'),record(B,'Ambiguous')]
+        bibtex = '@article{confirmed, title={Ambiguous}}'
+        self.h.http.search_results['Ambiguous']=[record(A,'Ambiguous'),
+                                               record(B,'Ambiguous', citationStyles={'bibtex':bibtex})]
         task=self.h.run('import',{'papers':[{'title':'Ambiguous'}]})
         self.assertEqual(task['status'],'partial')
         row=self.h.get()['imports'][0]
@@ -176,6 +178,7 @@ class WorkflowTests(unittest.TestCase):
             self.h.service.resolve_import(self.h.id,row['id'],C)
         self.h.service.resolve_import(self.h.id,row['id'],B)
         self.assertEqual(self.h.get()['importedIds'],[B])
+        self.assertEqual(self.h.get()['papers'][B].bibtex, bibtex)
         self.assertEqual(self.h.run('export')['status'],'completed')
 
     def test_fix_unmatched_row_retries_existing_row_without_duplicate_imports(self):
@@ -268,6 +271,9 @@ class WorkflowTests(unittest.TestCase):
             {'https://doi.org/10.1000/round-trip','https://publisher.example/round-trip.pdf?x=1,2'})
 
     def test_split_export_files_share_the_final_filtered_papers_and_order(self):
+        kept_bibtex = '@inproceedings{included, title={Paper A}}'
+        self.h.http.records[A]['citationStyles'] = {'bibtex':kept_bibtex}
+        self.h.http.records[B]['citationStyles'] = {'bibtex':'@article{excluded, title={Paper B}}'}
         self.h.import_ids(A,B)
         self.h.score_imported_for_export()
         self.h.http.records[B]['citationCount'] = 0
@@ -279,6 +285,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([p['paperId'] for p in papers],[A])
         self.assertEqual([p['paperId'] for p in meta],[A])
         self.assertEqual([p['paperId'] for p in downloads],[A])
+        with zipfile.ZipFile(self.h.service.export_path(task['id'])) as archive:
+            self.assertEqual(archive.read('papers.bib').decode('utf-8'), kept_bibtex+'\n')
         self.assertEqual(edges,[])
         self.assertEqual(task['stats']['excludedAfterRefresh'],1)
 
@@ -684,7 +692,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(self.h.store.list_tasks(self.h.id, True))
         self.assertTrue(self.h.service.export_path(first['id']).exists())
 
-    def test_unavailable_graph_warns_but_preserves_four_file_contract(self):
+    def test_unavailable_graph_warns_but_still_exports_paper_lists(self):
         self.h.import_ids(A)
         self.h.http.unavailable.add((A,'references'))
         task=self.h.run('export')

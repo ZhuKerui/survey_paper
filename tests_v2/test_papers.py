@@ -4,7 +4,7 @@ import json
 import unittest
 import zipfile
 
-from tests_v2.support import A, B, C, record
+from tests_v2.support import A, B, C, D, record
 from paper_atlas_v2.papers import (accepted, canonical_paper, export_bundle, export_filters,
                                  input_paper, matches_export, merge_metadata, other_links, parse_csv, relevance)
 
@@ -162,7 +162,7 @@ class PaperSchemaTests(unittest.TestCase):
         paper['assessment'] = {'relevant':True}
         self.assertTrue(accepted(paper, .5))
 
-    def test_split_exports_round_trip_use_paperids_for_edges_and_exactly_four_files(self):
+    def test_split_exports_round_trip_use_paperids_for_edges(self):
         first = canonical_paper(record(A, 'Title, "quoted"\n第二行'), {'label':'Same'}, imported=True)
         first['abstract'] = '摘要, "引用"\n第二行'
         second = canonical_paper(record(B), {'label':'Same'})
@@ -172,7 +172,7 @@ class PaperSchemaTests(unittest.TestCase):
         bundle, edges = export_bundle([first,second])
         self.assertEqual(edges, 2)
         with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
-            self.assertEqual(archive.namelist(), ['papers.csv','papers_meta.csv','papers_download.json','citations.csv'])
+            self.assertEqual(archive.namelist(), ['papers.csv','papers_meta.csv','papers_download.json','citations.csv','papers.bib'])
             for name in ('papers.csv','papers_meta.csv','citations.csv'):
                 self.assertTrue(archive.read(name).startswith(b'\xef\xbb\xbf'))
             text = archive.read('papers.csv').decode('utf-8-sig')
@@ -222,13 +222,26 @@ class PaperSchemaTests(unittest.TestCase):
         bundle, edges = export_bundle([])
         self.assertEqual(edges, 0)
         with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
-            self.assertEqual(archive.namelist(), ['papers.csv','papers_meta.csv','papers_download.json','citations.csv'])
+            self.assertEqual(archive.namelist(), ['papers.csv','papers_meta.csv','papers_download.json','citations.csv','papers.bib'])
             for name, headers in (
                     ('papers.csv',['简称','论文标题','paperId','abstract']),
                     ('papers_meta.csv',['简称','论文标题','论文链接','paperId','citation number','date','relevance']),
                     ('citations.csv',['source','target'])):
                 self.assertEqual(list(csv.reader(io.StringIO(archive.read(name).decode('utf-8-sig')))), [headers])
             self.assertEqual(json.loads(archive.read('papers_download.json')), [])
+            self.assertEqual(archive.read('papers.bib'), b'')
+
+    def test_bibtex_export_uses_unique_keys_and_keeps_recorded_entries(self):
+        entries = ('@article{shared,\n title = {中文标题}\n}',
+                   "@['JournalArticle', 'Conference']{Shared,\n title = {第二篇}\n}",
+                   '@misc{shared-2,\n title = {第三篇}\n}', 'unavailable')
+        papers = [canonical_paper(record(pid, citationStyles={'bibtex':entry}))
+                  for pid, entry in zip((A,B,C,D), entries)]
+        bundle, _ = export_bundle(papers)
+        with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+            self.assertEqual(archive.read('papers.bib').decode('utf-8'),
+                             entries[0]+'\n\n@misc{Shared-3,\n title = {第二篇}\n}\n\n'+entries[2]+'\n')
+        self.assertEqual([paper.bibtex for paper in papers], list(entries))
 
     def test_split_exports_preserve_missing_metadata_and_zero_citation_count(self):
         missing = canonical_paper({'paperId':B,'title':'Unknown'})

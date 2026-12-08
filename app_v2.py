@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Paper Atlas v2: import, discover citations, filter with AI, and export."""
+"""Paper Atlas v2: import, discover, screen, inspect, export and extract papers."""
 import argparse
+from email import policy
+from email.parser import BytesParser
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from paper_atlas_v2.api import APIClient, UpstreamError
+from paper_atlas_v2.codex_agent import INSTRUCTION_MAX_BYTES
 from paper_atlas_v2.paper import Paper
 from paper_atlas_v2.storage import Store
 from paper_atlas_v2.workflow import Service
@@ -97,13 +100,19 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 3 and parts[:2] == ['api', 'workspaces']:
                 return self.send(self.service.store.get_workspace(parts[2]))
             if parsed.path == '/api/tasks':
-                return self.send(self.service.store.list_tasks(query.get('workspaceId', ''), query.get('kind') == 'filter'))
+                return self.send(self.service.task_list(query.get('workspaceId', ''), query.get('kind') == 'filter'))
             if len(parts) == 3 and parts[:2] == ['api', 'tasks']:
-                return self.send(self.service.store.get_task(parts[2], include_results=False))
+                return self.send(self.service.task_details(parts[2]))
             if len(parts) == 3 and parts[:2] == ['api', 'history']:
-                return self.send(self.service.store.get_task(parts[2]))
+                return self.send(self.service.task_details(parts[2], include_results=True))
             if len(parts) == 3 and parts[:2] == ['api', 'inspections']:
                 return self.send(self.service.inspection_graph(parts[2]))
+            if parsed.path == '/api/extractions/status':
+                return self.send(self.service.agent.status())
+            if len(parts) == 3 and parts[:2] == ['api', 'extractions']:
+                result = self.service.extraction_result(parts[2])
+                content = json.dumps(result, ensure_ascii=False, allow_nan=False).encode('utf-8')
+                return self.send(content, filename='paper-atlas-extraction.json')
             if len(parts) == 4 and parts[:2] == ['api', 'exports'] and parts[3] == 'snapshot':
                 task = self.service.store.get_task(parts[2], include_results=False)
                 snapshot = self.service.store.export_snapshot(task['id'], final=True)
@@ -119,16 +128,38 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.send({'error':str(exc), **({'upstreamStatus':exc.status} if isinstance(exc, UpstreamError) else {})}, 400)
 
+    def _extraction_upload(self, workspace_id, length):
+        if not 0 < length <= INSTRUCTION_MAX_BYTES + 65536:
+            raise ValueError('任务说明文件最大 20 MiB。')
+        content_type = self.headers['Content-Type']
+        if '\r' in content_type or '\n' in content_type:
+            raise ValueError('上传请求格式无效。')
+        envelope = b'Content-Type: ' + content_type.encode('ascii') + b'\r\n\r\n'
+        message = BytesParser(policy=policy.default).parsebytes(envelope + self.rfile.read(length))
+        parts = list(message.iter_parts())
+        fields = {part.get_param('name', header='Content-Disposition'):part for part in parts}
+        if message.defects or len(parts) != 2 or fields.keys() != {'params', 'instructions'}:
+            raise ValueError('请上传一份任务说明文件和抽取设置。')
+        params = json.loads(fields['params'].get_payload(decode=True) or b'')
+        if not isinstance(params, dict):
+            raise ValueError('抽取设置必须是对象。')
+        upload = fields['instructions']
+        return self.service.start(workspace_id, 'extract', params,
+                                  instruction_upload=(upload.get_filename(), upload.get_payload(decode=True)))
+
     def do_POST(self):
         try:
             self._local()
             length = int(self.headers.get('Content-Length', 0))
+            parts = urlparse(self.path).path.strip('/').split('/')
+            if (len(parts) == 4 and parts[:2] == ['api', 'workspaces'] and parts[3] == 'extract'
+                    and self.headers.get_content_type() == 'multipart/form-data'):
+                return self.send(self._extraction_upload(parts[2], length))
             if not 0 < length <= 20_000_000:
                 raise ValueError('请求体为空或超过 20 MB。')
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise ValueError('请求体必须是对象。')
-            parts = urlparse(self.path).path.strip('/').split('/')
             if parts == ['api', 'workspaces']:
                 return self.send(self.service.store.create_workspace(body.get('name', '论文工作区')))
             if parts == ['api', 'settings']:
@@ -139,7 +170,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(self.service.delete_workspace(workspace_id))
                 if action == 'prefilter':
                     return self.send(self.service.save_prefilter(workspace_id, body))
-                if action in ('import', 'refresh', 'discover', 'filter', 'inspect', 'export'):
+                if action in ('import', 'refresh', 'discover', 'filter', 'inspect', 'export', 'extract'):
                     return self.send(self.service.start(workspace_id, action, body))
                 if action == 'resolve':
                     return self.send(self.service.resolve_import(workspace_id, body.get('rowId'), body.get('paperId'),
@@ -162,11 +193,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send({'error':str(exc), **({'upstreamStatus':exc.status} if isinstance(exc, UpstreamError) else {})}, 400)
 
 
-def create_server(port=8766, db_path=None, client_factory=None):
+def create_server(port=8766, db_path=None, client_factory=None, agent=None):
     store = Store(db_path or ROOT / 'data' / 'dashboard_v2.sqlite3')
     client = client_factory(store) if client_factory else APIClient(store)
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
-    server.service = Service(store, client)
+    server.service = Service(store, client, agent=agent)
     server.daemon_threads = True
     return server
 
@@ -183,4 +214,5 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         pass
     finally:
+        server.service.stop_extractions()
         server.server_close()

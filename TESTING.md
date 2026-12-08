@@ -4,6 +4,41 @@
 
 使用说明见[文档目录](docs/README.md)，现行验证命令与数据隔离方式见[开发与测试](docs/development.md)。
 
+## 2026-12-07 · BibTeX 检索与 ZIP 导出
+
+- `uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v` 的 293 项通过。覆盖按标题导入、候选确认、双向引用及分页恢复、保留已有条目、查验快照冻结、重复引用键与空 `.bib`。日志位于 `/tmp/paper-atlas-bibtex.WdX4vJ/python-final.log`。
+- `node tests_v2/test_frontend.cjs`、`node tests_v2/test_theme.cjs`、`node tests_v2/test_graph.cjs`、`node --check static_v2/app.js`、`node --check static_v2/graph.js`、`node --check tests_v2/test_browser.cjs` 和 `git diff --check` 通过。
+- `node tests_v2/test_browser.cjs --spawn /tmp/paper-atlas-bibtex.WdX4vJ/browser-final /opt/homebrew/lib/node_modules/@playwright/cli/node_modules/playwright` 通过。使用 `zipfile` 检查全部 16 份下载的 ZIP，确认 `papers.bib` 的条目与最终名单及顺序一致。浏览器日志和 ZIP 对照记录分别位于 `/tmp/paper-atlas-bibtex.WdX4vJ/browser-final.log`、`/tmp/paper-atlas-bibtex.WdX4vJ/archive-check.log`。
+- 另用 `Harness` 验证按标题导入和引用发现的论文可进入同一个 `papers.bib`，被排除的论文不进入汇总，关联 ZIP 打包时未重新查询上游。日志位于 `/tmp/paper-atlas-bibtex.WdX4vJ/discovery-export.log`。各项验收使用模拟 API、临时数据库和导出目录。
+
+## 2026-12-07 · 文献抽取权限与失败重试
+
+- `.venv/bin/python -m unittest tests_v2.test_extraction tests_v2.test_http -v` 的 41 项通过，覆盖有效 JSON 错误回复、历史状态纠正及只重试失败论文。完整回归 `uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v` 的 292 项通过。日志为 `/tmp/paper-atlas-extraction-recovery-targeted.log` 和 `/tmp/paper-atlas-extraction-recovery-python.log`。
+- `node tests_v2/test_frontend.cjs`、`node tests_v2/test_theme.cjs`、`node tests_v2/test_graph.cjs`、前端语法检查及 `git diff --check` 通过。`node tests_v2/test_browser.cjs --spawn /tmp/paper-atlas-extraction-recovery-browser /opt/homebrew/lib/node_modules/@playwright/cli/node_modules/playwright` 通过，日志位于 `/tmp/paper-atlas-extraction-recovery-browser.log`。
+- 在系统临时目录和 `/tmp` 下用真实 Codex CLI 的 `sandbox` 和 `debug prompt-input` 验证目录权限。两类准备文件均可读，目录外同级文件和写入仍受限制。日志位于 `/tmp/paper-atlas-extraction-recovery-sandbox.log`。
+- 通过 SQLite URI `mode=ro` 核对报告的任务。重新生成的汇总将 87 条错误回复归为抽取失败，另有 6 篇下载失败和 511 篇有抽取回复。未改写原记录，也未重新调用模型。只读核对日志位于 `/tmp/paper-atlas-extraction-recovery-readonly.log`。其它回归使用临时数据库、模拟上游和模拟 Codex。
+
+## 2026-12-07 · 上传系统文献回顾任务说明
+
+- `.venv/bin/python -m unittest tests_v2.test_extraction tests_v2.test_workspaces -v` 的 14 项相关测试通过，覆盖文件格式和大小校验、带图表的 PDF 页面准备、重启后保留原说明及删除工作区时清理文件。日志位于 `/tmp/paper-atlas-instruction-upload-targeted.log`。
+- `uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v` 的 290 项回归通过，日志位于 `/tmp/paper-atlas-instruction-upload-python.log`。`node tests_v2/test_frontend.cjs`、`node tests_v2/test_theme.cjs`、`node tests_v2/test_graph.cjs`、`node --check static_v2/app.js`、`node --check static_v2/graph.js`、`node --check tests_v2/test_browser.cjs` 和 `git diff --check` 通过。
+- `node tests_v2/test_browser.cjs --spawn /tmp/paper-atlas-instruction-upload-browser /opt/homebrew/lib/node_modules/@playwright/cli/node_modules/playwright` 通过。上传了 57,615 字节的 Markdown 说明，验证文件名、抽取结果和重新加载。深色桌面、390px 浅色截图、16 份 ZIP 与 1 份 JSON 位于输出目录，日志位于 `/tmp/paper-atlas-instruction-upload-browser.log`。
+- 另用含图表的 PDF 通过 HTTP 上传，验证原始字节、中文文件名和 SHA-256。真实 Poppler 生成说明及论文各自的正文和页面 PNG，模拟 Codex CLI 从临时目录读取并返回 JSON。日志位于 `/tmp/paper-atlas-instruction-upload-pdf.log`。验收使用临时数据库与任务目录，未调用真实模型。
+
+## 2026-12-07 · 系统文献回顾
+
+- `.venv/bin/python -m unittest tests_v2.test_extraction -v` 的 5 项相关测试通过。覆盖查验名单冻结、PDF 下载失败、无效 JSON、并行篇数、取消与手动继续、工作区隔离及任务文件清理。完整回归 `uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v` 的 287 项通过，日志位于 `/tmp/paper-atlas-extraction-python.log`。
+- `node tests_v2/test_frontend.cjs`、`node tests_v2/test_theme.cjs`、`node tests_v2/test_graph.cjs`、`node --check static_v2/app.js`、`node --check static_v2/graph.js`、`node --check tests_v2/test_browser.cjs` 和 `git diff --check` 通过。
+- `node tests_v2/test_browser.cjs --spawn /tmp/paper-atlas-extraction-browser /opt/homebrew/lib/node_modules/@playwright/cli/node_modules/playwright` 通过。覆盖键盘导航、默认值、手动参数、直接使用查验结果、下载和重新加载。深色桌面、390px 浅色截图、16 份模拟 ZIP 与 1 份 JSON 位于输出目录，日志位于 `/tmp/paper-atlas-extraction-browser.log`。JSON 包含 17 篇论文，其中 2 篇抽取成功、15 篇无 PDF 候选。
+- 使用临时数据库、任务目录、模拟上游及模拟 Codex。另用真实 Poppler 和模拟 CLI 验证 PDF 文本、页面 PNG 与 JSON 回传，日志位于 `/tmp/paper-atlas-extraction-cli-smoke.log`。本机 Codex CLI 的 ChatGPT 登录检查通过，未发起真实模型请求。
+
+## 2026-12-07 · 严格分页查验跳过无有效引用数据的论文
+
+- `.venv/bin/python -m unittest tests_v2.test_inspection tests_v2.test_api tests_v2.test_collection_state tests_v2.test_refresh_imported -v` 的 59 项相关测试通过，日志为 `/tmp/paper-atlas-strict-skip-targeted.log`。`uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v` 的 282 项回归通过，日志为 `/tmp/paper-atlas-strict-skip-python.log`。新增覆盖批量返回 null、paperId 不匹配、继续分页、保留恢复时的排除记录和关联 ZIP 的名单及 PDF。
+- `node tests_v2/test_frontend.cjs`、`node tests_v2/test_theme.cjs`、`node tests_v2/test_graph.cjs`、`node --check static_v2/app.js`、`node --check static_v2/graph.js`、`node --check tests_v2/test_browser.cjs` 和 `git diff --check` 通过。
+- `node tests_v2/test_browser.cjs --spawn /tmp/paper-atlas-strict-skip-browser /opt/homebrew/lib/node_modules/@playwright/cli/node_modules/playwright` 通过，日志为 `/tmp/paper-atlas-strict-skip-browser.log`。键盘展开的跳过说明在深色桌面和 390px 浅色布局中均可读，无脚本错误和页面横向溢出。截图及 16 份模拟 ZIP 位于输出目录。使用 Python `zipfile` 校验其中 `strict-skip.zip` 的 CRC、三份论文清单及引用边，内容与查验图一致。
+- 测试使用 `Harness`、`FakeHTTP` 和 `preview_server.py` 的临时数据库与导出目录，全程使用模拟上游响应。
+
 ## 2026-12-07 · 更新已导入论文数据
 
 - `.venv/bin/python -m unittest tests_v2.test_refresh_imported -v` 的 4 项验收通过。覆盖最新论文元数据、后续引用、首末作者指标、缺失数据回退、工作区隔离、冻结快照和取消后继续。`uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v` 的 280 项回归通过，日志为 `/tmp/paper-atlas-refresh-python-final.log`。

@@ -1,4 +1,6 @@
-"""Import, discovery, metadata prefiltering, AI scoring and export per workspace."""
+"""Import, discovery, screening, inspection, export and extraction per workspace."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 import copy
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import time
 import uuid
 
 from .api import APIClient, Cancelled, EFFORTS, UpstreamError
+from . import codex_agent
 from .paper import Paper
 from .export_files import ExportFiles
 from .exports import internal_edges
@@ -57,10 +60,11 @@ class TaskContext:
 
 
 class Service:
-    def __init__(self, store, client=None, export_dir=None):
+    def __init__(self, store, client=None, export_dir=None, agent=None):
         self.store, self.client = store, client or APIClient(store)
         self.export_dir = Path(export_dir or store.path.parent / 'exports_v2')
         self.export_files = ExportFiles(self.store, self.client, self.export_dir)
+        self.agent = agent if agent is not None else codex_agent.CodexAgent()
         self.lock = threading.RLock()
         self.active = {}
         self.requests = threading.BoundedSemaphore(16)
@@ -70,13 +74,22 @@ class Service:
         if workspace_id in self.active:
             raise ValueError('该工作区已有任务正在运行，请等待或取消后继续。')
 
+    def stop_extractions(self):
+        with self.lock:
+            running = [runtime for runtime in self.active.values() if runtime['task']['kind'] == 'extract']
+            for runtime in running:
+                runtime['cancel'].set()
+        for runtime in running:
+            if runtime.get('thread'):
+                runtime['thread'].join(2)
+
     def delete_workspace(self, workspace_id):
         with self.lock:
             self._idle(workspace_id)
             tasks = self.store.delete_workspace(workspace_id)
             warnings = []
             for task in tasks:
-                if task['kind'] != 'export':
+                if task['kind'] not in ('export', 'extract'):
                     continue
                 try:
                     target = self.export_path(task['id'])
@@ -129,10 +142,11 @@ class Service:
             self.store.mutate_workspace(workspace_id, apply)
         return self.store.get_workspace(workspace_id)
 
-    def start(self, workspace_id, kind, params=None, background=True):
+    def start(self, workspace_id, kind, params=None, background=True, *, instruction_upload=None):
         params = copy.deepcopy(params or {})
         export_papers = None
-        if kind not in ('import', 'refresh', 'discover', 'filter', 'inspect', 'export'):
+        instruction_content = None
+        if kind not in ('import', 'refresh', 'discover', 'filter', 'inspect', 'export', 'extract'):
             raise ValueError('无效的模块。')
         with self.lock:
             self._idle(workspace_id)
@@ -156,6 +170,14 @@ class Service:
                 if not workspace['importedIds']:
                     raise ValueError('请先导入至少一篇论文。')
                 params = {'paperIds':list(dict.fromkeys(workspace['importedIds']))}
+            elif kind == 'extract':
+                source = self._inspection_snapshot(params.get('inspectionId'), workspace_id)
+                instruction_file = None
+                if instruction_upload is not None:
+                    filename, instruction_content = instruction_upload
+                    instruction_file = codex_agent.instruction_metadata(filename, instruction_content)
+                params = self._extraction_params(params, source, instruction_file)
+                export_papers = [Paper.from_dict(p) for p in source['papers']]
             else:
                 self._ready(workspace)
                 if kind == 'discover':
@@ -169,13 +191,7 @@ class Service:
                     params['prefilter'] = prefilter_filters(workspace.get('prefilter', {}))
                 if kind == 'export' and 'inspectionId' in params:
                     inspection_id = params['inspectionId']
-                    if not isinstance(inspection_id, str):
-                        raise ValueError('请先补全引用图并选择有效的查验结果。')
-                    inspection = self.store.get_task(inspection_id, include_results=False)
-                    source = self.store.export_snapshot(inspection_id, final=True)
-                    if (inspection['workspaceId'] != workspace_id or inspection['kind'] != 'inspect'
-                            or inspection['status'] != 'completed' or source is None):
-                        raise ValueError('只能导出当前工作区已完成的查验结果。')
+                    source = self._inspection_snapshot(inspection_id, workspace_id)
                     export_papers = [Paper.from_dict(p) for p in source['papers']]
                     # A linked export always uses exactly the graph the user inspected.
                     params = {**source['params'], 'inspectionId':inspection_id,
@@ -208,7 +224,7 @@ class Service:
             if export_papers is None:
                 self.store.create_task(task)
             else:
-                self.store.create_task(task, export_papers=export_papers)
+                self.store.create_task(task, export_papers=export_papers, instruction_content=instruction_content)
             if kind == 'filter':
                 for paper_id in params['paperIds']:
                     self.store.edit_paper(workspace_id, paper_id, lambda p:p.set_assessment(None))
@@ -300,7 +316,7 @@ class Service:
 
     def resume(self, task_id, background=True):
         with self.lock:
-            task = self.store.get_task(task_id, include_results=False)
+            task = self.task_details(task_id)
             self._idle(task['workspaceId'])
             if task['status'] not in ('failed', 'cancelled', 'interrupted', 'partial'):
                 raise ValueError('此任务无需继续。')
@@ -795,6 +811,10 @@ class Service:
         if ctx.task['params'].get('inspectionId'):
             self._export_inspection(ctx)
             return
+        task_id = ctx.task['id']
+        strict = ctx.task['params'].get('strictPagination', False)
+        # Persist exclusions with the task so continuing it uses the same selection.
+        excluded = {w['paperId']:w['message'] for w in ctx.task['warnings'] if w['kind'] == 'graphExcluded'}
         papers = self.store.export_papers(ctx.task['id'])
         filters = export_filters(ctx.task['params'])
         if ctx.task['params']['refreshMetadata']:
@@ -813,6 +833,7 @@ class Service:
             papers = self.store.export_papers(ctx.task['id'])
             # Refresh the whole scored scope BEFORE metadata criteria can exclude it.
             papers = [p for p in papers if p.matches_export(without_author_filter(filters))]
+        papers = [p for p in papers if p.paper_id not in excluded]
         if any(group.get('minLastAuthorCitations') is not None for group in prefilter_groups(filters)):
             papers, checked = self._resolve_export_authors(papers, filters, ctx)
             unknown = sum((p.last_author or {}).get('citationCount') is None for p in checked)
@@ -821,16 +842,34 @@ class Service:
             ctx.task.setdefault('stats', {})['authors'] = {'checkedPapers':len(checked),
                 'unknownPapers':unknown, 'belowMinimumPapers':len(checked)-unknown-passed, 'passedPapers':passed}
             papers = selected
-        strict = ctx.task['params'].get('strictPagination', False)
         graph_stats = ctx.task.setdefault('stats', {}).setdefault('graph', {
             'strict':strict, 'requests':0, 'elapsedSeconds':0, 'checkedPapers':0,
             'papersWithNewEdges':0, 'newInternalEdges':0, 'skippedDirections':0})
-        ctx.plan(len(papers)+1, '项')
+        graph_total = ctx.task['progress']['done']+len(papers)+len(excluded)+1
+        ctx.plan(graph_total, '项')
+        if excluded:
+            ctx.step(len(excluded))
+
+        by_id = {p.paper_id:p for p in papers}
+        def exclude_graph(pid, reason):
+            ctx.check()
+            paper = by_id[pid]
+            message = f'《{paper.title or paper.label or pid}》：{reason}'
+            ctx.warning(pid, message, 'graphExcluded')
+            excluded[pid] = message
+            ctx.step()
+
+        unavailable_handlers = {
+            'on_missing':lambda pid:exclude_graph(pid, 'Semantic Scholar 未返回该论文的引用数据。'),
+            'on_mismatch':lambda pid:exclude_graph(pid, 'Semantic Scholar 返回的 paperId 与请求不一致。'),
+        } if strict and ctx.task['kind'] == 'inspect' else {}
         # Collect the entire batch graph BEFORE pagination, so cross-paper duplicates
         # never inflate the measured benefit of later supplemental requests.
         batch = self.client.graphs(papers, True, ctx,
-            lambda pid,data:self._merge_graph(workspace_id, pid, data, ctx), strict_pagination=False)
-        results = self.store.get_task(ctx.task['id'])['results']
+            lambda pid,data:self._merge_graph(workspace_id, pid, data, ctx),
+            strict_pagination=False, **unavailable_handlers)
+        papers = [p for p in papers if p.paper_id not in excluded]
+        results = self.store.get_task(task_id)['results']
         baseline = next((r for r in results if r.get('kind')=='graphBaseline'), None)
         if baseline is None:
             initial = [self.store.export_paper(ctx.task['id'], p.paper_id) for p in papers]
@@ -849,8 +888,9 @@ class Service:
         update_yield()
         graph_stats['skippedDirections'] = sum(not g.get('terminal') for data in batch.values() for g in data['graphs'].values())
         if strict:
-            pending = [self.store.export_paper(ctx.task['id'], pid) for pid in baseline['paperIds'] if pid not in comparisons]
-            ctx.plan(len(papers)+len(pending)+1, '项')
+            pending = [self.store.export_paper(task_id, pid) for pid in baseline['paperIds']
+                       if pid in ids and pid not in comparisons]
+            ctx.plan(graph_total+len(pending), '项')
             def collect_supplement(pid, data):
                 self._merge_graph(workspace_id, pid, data, ctx)
                 paper = self.store.export_paper(ctx.task['id'], pid)
@@ -876,7 +916,7 @@ class Service:
         inputs = self.store.export_snapshot(ctx.task['id'])
         selected_ids = {p.paper_id for p in selected}
         decisions = [{'paperId':p.paper_id, 'selected':p.paper_id in selected_ids,
-                      'reasons':p.export_exclusions(filters),
+                      'reasons':[excluded[p.paper_id]] if p.paper_id in excluded else p.export_exclusions(filters),
                       'values':{'relevance':p.export_relevance(filters), 'citationCount':p.citation_count, 'date':p.date,
                                 'abstractAvailable':bool((p.abstract or '').strip()), 'lastAuthor':p.last_author}}
                      for p in self.store.export_papers(ctx.task['id'])]
@@ -898,7 +938,9 @@ class Service:
         ctx.task['stats'] = copy.deepcopy(frozen['stats'])
         ctx.task['warnings'] = copy.deepcopy(frozen['warnings'])
         ctx.step()
+        skipped = sum(w['kind'] == 'graphExcluded' for w in frozen['warnings'])
         ctx.status(f'引用图已准备：{len(frozen["papers"])} 篇论文、{frozen["stats"]["edges"]} 条引用关系。'
+                   + (f'已跳过 {skipped} 篇无法取得有效引用数据的论文。' if skipped else '') +
                    '可在下方查验，确认后点击“导出 ZIP”。')
 
     def _export_inspection(self, ctx):
@@ -921,18 +963,177 @@ class Service:
         self._package_export(ctx, self.store.finalize_export(ctx.task['id'], snapshot))
 
     def inspection_graph(self, task_id):
-        task = self.store.get_task(task_id, include_results=False)
-        snapshot = self.store.export_snapshot(task_id, final=True)
-        if task['kind'] != 'inspect' or task['status'] != 'completed' or snapshot is None:
-            raise ValueError('引用图尚未成功补全，暂不可查验。')
+        snapshot = self._inspection_snapshot(task_id)
         fields = ('paperId', 'label', 'title', 'url', 'abstract', 'citationCount', 'date', 'venue',
                   'authors', 'firstAuthor', 'lastAuthor', 'imported', 'relevance')
         papers = [Paper.from_dict(p) for p in snapshot['papers']]
-        return {'taskId':task_id, 'workspaceId':task['workspaceId'], 'sha256':snapshot['sha256'],
+        return {'taskId':task_id, 'workspaceId':snapshot['workspaceId'], 'sha256':snapshot['sha256'],
                 'finalizedAt':snapshot['finalizedAt'], 'params':snapshot['params'],
                 'papers':[{**{key:p.get(key) for key in fields}, 'pdfCandidates':p.pdf_candidates} for p in papers],
                 'edges':[{'source':a, 'target':b} for a,b in sorted(internal_edges(papers))],
                 'stats':snapshot['stats'], 'warnings':snapshot['warnings']}
+
+    def _inspection_snapshot(self, task_id, workspace_id=None):
+        if not isinstance(task_id, str) or not task_id:
+            raise ValueError('请先补全引用图并选择查验结果。')
+        task = self.store.get_task(task_id, include_results=False)
+        if workspace_id is not None and task['workspaceId'] != workspace_id:
+            raise ValueError('请选择当前工作区的查验结果。')
+        snapshot = self.store.export_snapshot(task_id, final=True)
+        if task['kind'] != 'inspect' or task['status'] != 'completed' or snapshot is None:
+            raise ValueError('引用图尚未成功补全，暂不可查验。')
+        return snapshot
+
+    @staticmethod
+    def _extraction_params(params, inspection, instruction_file=None):
+        model = params.get('model', codex_agent.DEFAULT_MODEL)
+        effort = params.get('effort', codex_agent.DEFAULT_EFFORT)
+        concurrency = params.get('concurrency', codex_agent.DEFAULT_CONCURRENCY)
+        if instruction_file is None:
+            instructions = params.get('instructions')
+            if not isinstance(instructions, str) or not instructions.strip() or len(instructions) > 20000:
+                raise ValueError('请上传任务说明文件。')
+            try:
+                instructions.encode('utf-8')
+            except UnicodeError:
+                raise ValueError('抽取任务说明包含无效字符。') from None
+            description = {'instructions':instructions.strip()}
+        else:
+            description = {'instructionFile':instruction_file}
+        if not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}', model.strip()):
+            raise ValueError('请输入有效的 Codex 模型 ID。')
+        if effort not in codex_agent.EFFORTS:
+            raise ValueError('请选择有效的思考强度。')
+        if type(concurrency) is not int or not 1 <= concurrency <= 16:
+            raise ValueError('并行数量必须是 1–16 的整数。')
+        return {'inspectionId':inspection['taskId'], 'inspectionSha256':inspection['sha256'],
+                **description, 'model':model.strip(), 'effort':effort, 'concurrency':concurrency}
+
+    def _run_extract(self, ctx):
+        task = ctx.task
+        papers = self.store.export_papers(task['id'])
+        completed = {result['paperId'] for result in self.store.get_task(task['id'])['results']
+                     if result.get('kind') == 'extraction' and result['status'] == 'extracted'
+                     and not codex_agent.extraction_error(result.get('extraction'))}
+        with ExitStack() as resources:
+            directory = None
+            if any(p.paper_id not in completed and p.pdf_candidates for p in papers):
+                status = self.agent.status()
+                if not status['ready']:
+                    raise ValueError(status['message'])
+                metadata = task['params'].get('instructionFile')
+                if metadata:
+                    ctx.status('正在准备上传的任务说明…')
+                    content = self.store.extraction_file(task['id'])
+                    if content is None:
+                        raise ValueError('找不到本任务的说明文件。请重新上传并开始新任务。')
+                    directory = resources.enter_context(self.agent.prepare_instructions(metadata, content, ctx))
+            return self._extract_papers(ctx, papers, completed, directory)
+
+    def _extract_papers(self, ctx, papers, completed, instruction_directory):
+        task = ctx.task
+        downloads = self.export_files.download(ctx, papers, already_processed=completed)
+        pdfs = {result['paperId']:result for result in downloads if result['status'] == 'downloaded'}
+        pending = [paper for paper in papers if paper.paper_id in pdfs and paper.paper_id not in completed]
+        total = len(pending)
+        ctx.plan(ctx.task['progress']['done'] + total, '项')
+        ctx.status(f'正在用 Codex 抽取 {total} 篇论文…')
+        task['warnings'] = [warning for warning in task['warnings'] if warning['kind'] != 'extraction']
+
+        def extract_one(paper):
+            ctx.check()
+            path = self.export_pdf_dir(task['id']) / pdfs[paper.paper_id]['filename']
+            return self.agent.extract(path, paper, task['params'], ctx, instruction_directory=instruction_directory)
+
+        failures = 0
+        with ThreadPoolExecutor(max_workers=task['params']['concurrency']) as pool:
+            futures = {pool.submit(extract_one, paper):paper for paper in pending}
+            for future in as_completed(futures):
+                paper = futures[future]
+                result = {'kind':'extraction', 'paperId':paper.paper_id}
+                try:
+                    data = future.result()
+                    if message := codex_agent.extraction_error(data):
+                        raise ValueError(message)
+                except Cancelled:
+                    continue
+                except (OSError, ValueError) as error:
+                    message = str(error) if isinstance(error, ValueError) else '无法启动 Codex 或读取本地文件。'
+                    result.update(status='extractionFailed', message=message)
+                    ctx.warning(paper.paper_id, f'{paper.title} · {message}', 'extraction')
+                    failures += 1
+                else:
+                    result.update(status='extracted', extraction=data)
+                    completed.add(paper.paper_id)
+                self.store.save_result(task['id'], '__extraction__' + paper.paper_id, result)
+                ctx.step()
+        ctx.check()
+        skipped = len(papers) - len(downloads)
+        failed = len(downloads) - len(pdfs) + failures
+        task['stats'].update(papers=len(papers), extracted=len(completed), skipped=skipped, failed=failed)
+        task['extractionResultVersion'] = 2
+        ctx.status(self._extraction_summary(task['stats']))
+        return 'partial' if failed else 'completed'
+
+    @staticmethod
+    def _extraction_summary(stats):
+        return (f'已抽取 {stats["extracted"]}/{stats["papers"]} 篇 · 无 PDF 候选 {stats["skipped"]} 篇'
+                f' · 失败 {stats["failed"]} 篇。')
+
+    def _extraction_task_view(self, task):
+        if (task['kind'] != 'extract' or task['status'] not in ('completed', 'partial')
+                or task.get('extractionResultVersion') == 2):
+            return task
+        results = task['results'] if 'results' in task else self.store.extraction_replies_with_error(task['id'])
+        errors = {result['paperId']:message for result in results
+                  if result.get('kind') == 'extraction' and result['status'] == 'extracted'
+                  and (message := codex_agent.extraction_error(result.get('extraction')))}
+        if not errors:
+            return task
+        stats = task['stats']
+        correct_stats = {**stats, 'extracted':stats['extracted']-len(errors), 'failed':stats['failed']+len(errors)}
+        warnings = [*task['warnings'], *({'paperId':pid, 'kind':'extraction', 'message':message}
+                                         for pid, message in errors.items())]
+        view = {**task, 'status':'partial', 'stats':correct_stats, 'warnings':warnings,
+                'message':self._extraction_summary(correct_stats)}
+        if 'results' in task:
+            view['results'] = [
+                {'kind':'extraction', 'paperId':result['paperId'], 'status':'extractionFailed',
+                 'message':errors[result['paperId']]}
+                if result.get('kind') == 'extraction' and result['paperId'] in errors else result
+                for result in results]
+        return view
+
+    def task_details(self, task_id, include_results=False):
+        with self.lock:
+            return self._extraction_task_view(self.store.get_task(task_id, include_results))
+
+    def task_list(self, workspace_id, filters_only=False):
+        with self.lock:
+            return [self._extraction_task_view(task) for task in self.store.list_tasks(workspace_id, filters_only)]
+
+    def extraction_result(self, task_id):
+        with self.lock:
+            task = self.task_details(task_id, include_results=True)
+            if task['kind'] != 'extract' or task['status'] not in ('completed', 'partial'):
+                raise ValueError('文献抽取尚未完成，暂不可下载。')
+            papers = self.store.export_papers(task_id)
+        downloads = {result['paperId']:result for result in task['results'] if result.get('kind') == 'pdfDownload'}
+        extracted = {result['paperId']:result for result in task['results'] if result.get('kind') == 'extraction'}
+        rows = []
+        for paper in papers:
+            row = {'paperId':paper.paper_id, 'title':paper.title, 'label':paper.label}
+            pdf = downloads.get(paper.paper_id)
+            if pdf is None:
+                row.update(status='noPdf')
+            elif pdf['status'] == 'failed':
+                row.update(status='pdfDownloadFailed', message=pdf['message'])
+            else:
+                result = extracted[paper.paper_id]
+                row.update(pdfUrl=pdf['url'], pdfSha256=pdf['sha256'],
+                           **{key:value for key,value in result.items() if key not in ('kind', 'paperId')})
+            rows.append(row)
+        return {'formatVersion':1, 'taskId':task_id, 'params':task['params'], 'stats':task['stats'], 'papers':rows}
 
     def _package_export(self, ctx, frozen):
         self.export_files.package(ctx, frozen)

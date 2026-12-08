@@ -102,6 +102,8 @@ class CollectionStateTests(unittest.TestCase):
 
     def test_page_checkpoint_survives_cancel_and_restart(self):
         self.h.http.records[A] = record(A, references=[B,C,D])
+        bibtex = '@article{onFirstPage, title={Paper B}}'
+        self.h.http.records[B]['citationStyles'] = {'bibtex':bibtex}
         self.h.http.truncate[(A,'references')] = 0
         self.h.http.page_size = 1
         self.h.import_ids(A)
@@ -114,6 +116,7 @@ class CollectionStateTests(unittest.TestCase):
         checkpoint = self.h.store.graph_checkpoint(task['id'], A, 'references', True)
         self.assertEqual(checkpoint['pagination']['nextOffset'], 1)
         self.assertEqual(checkpoint['pagination']['graph']['records'][B]['title'], 'Paper B')
+        self.assertEqual(checkpoint['pagination']['graph']['records'][B]['bibtex'], bibtex)
         self.restart()
         self.h.http.calls.clear()
         self.h.http.hook = None
@@ -123,6 +126,7 @@ class CollectionStateTests(unittest.TestCase):
         self.assertFalse(any(c['path']=='/paper/'+A or c['path']=='/paper/batch' for c in self.h.http.calls))
         self.assertEqual(self.h.get()['papers'][A].references, [B,C,D])
         self.assertEqual(self.h.get()['papers'][B].abstract, 'Abstract for b')
+        self.assertEqual(self.h.get()['papers'][B].bibtex, bibtex)
 
     def test_final_page_is_durable_even_if_cancelled_before_merge_callback(self):
         self.h.http.truncate[(A,'references')] = 0
