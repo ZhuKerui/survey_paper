@@ -8,7 +8,8 @@ const state = {workspace:null, tasks:[], active:null, starting:false, version:0,
   extractInspectionId:'', codexStatus:null, checkingCodex:false};
 const statusNames = {running:'正在进行', cancelling:'正在取消', completed:'已完成', partial:'需要确认或存在失败', failed:'失败', cancelled:'已取消', interrupted:'已中断'};
 const kindNames = {import:'导入论文', refresh:'更新论文数据', discover:'搜索引用', filter:'AI 筛选', inspect:'补全引用图', export:'导出 ZIP', extract:'文献抽取'};
-const moduleNames = {import:'导入论文', discover:'搜索引用', prefilter:'预筛选', filter:'AI 筛选', export:'筛选结果查验', extract:'系统文献回顾'};
+const modules = ['import','expand','export','extract'];
+const expansionModules = ['discover','prefilter','filter'];
 const taskModule = kind => ({refresh:'import', inspect:'export'})[kind] || kind;
 const fieldNames = {label:'简称', title:'标题', url:'链接', paperId:'paperId', abstract:'摘要', citationCount:'被引量', date:'论文日期', authors:'作者', venue:'发表来源（venue）'};
 const researchQuestionFields = [
@@ -39,37 +40,50 @@ function researchQuestionDetails(params) {
 }
 function moduleFromHash() {
   const kind = window.location.hash.slice(1).replace(/-module$/, '');
-  return Object.hasOwn(moduleNames,kind) ? kind : 'import';
+  return modules.includes(kind) || expansionModules.includes(kind) ? kind : 'import';
 }
 function selectModule(kind, {updateHash=true, focus=false}={}) {
-  if (!Object.hasOwn(moduleNames,kind)) return;
+  const child = expansionModules.includes(kind), page = child ? 'expand' : kind;
+  if (!modules.includes(page)) return;
   const tabTop = $('module-workspace').offsetTop, resetScroll = window.scrollY > tabTop;
-  state.module = kind;
-  for (const name of Object.keys(moduleNames)) {
-    const selected = name === kind, tab = $(name+'-tab');
+  state.module = page;
+  for (const name of modules) {
+    const selected = name === page, tab = $(name+'-tab');
     tab.setAttribute('aria-selected',String(selected));
     tab.tabIndex = selected ? 0 : -1;
     $(name+'-module').hidden = !selected;
   }
   if (updateHash && window.location.hash !== '#'+kind+'-module') window.history.pushState(null,'','#'+kind+'-module');
-  if (focus) $(kind+'-tab').focus({preventScroll:true});
-  if (resetScroll) window.scrollTo({top:tabTop,behavior:'instant'});
+  if (child) {
+    const details = $(kind+'-module');
+    details.open = true;
+    if (focus) $(kind+'-toggle').focus({preventScroll:true});
+    details.scrollIntoView({block:'start',behavior:'instant'});
+  } else {
+    if (focus) $(page+'-tab').focus({preventScroll:true});
+    if (resetScroll) window.scrollTo({top:tabTop,behavior:'instant'});
+  }
   if(kind==='export')state.graphView?.resize();
   if(kind==='extract'&&!state.codexStatus)checkCodexStatus();
 }
 function renderModuleTabs() {
-  const groups = lists(), criteria=appliedPrefilter(), labels = {
+  const groups = lists(), criteria=appliedPrefilter();
+  const discovered = Object.values(state.workspace?.papers || {}).filter(p=>!p.imported).length;
+  const labels = {
     import:`${groups.imported.length} 篇导入`,
-    discover:`${Object.values(state.workspace?.papers || {}).filter(p=>!p.imported).length} 篇发现`,
+    expand:`${discovered} 篇发现`,
+    discover:`${discovered} 篇发现`,
     prefilter:`${prefilterScope(criteria).filter(p=>!prefilterReasons(p,criteria).length).length} 篇保留`,
     filter:`${groups.scored.length} 篇已评分`,
     export:taskFor('inspect')?.status === 'completed' ? `${taskFor('inspect').stats?.papers ?? 0} 篇可查验` : '尚未补全引用图',
     extract:taskFor('extract') ? `${taskFor('extract').stats?.extracted ?? 0} 篇已抽取` : '尚未抽取'
   };
-  for (const kind of Object.keys(moduleNames)) {
-    const task = state.tasks.find(t=>taskModule(t.kind)===kind), needsAttention = task && task.status !== 'completed';
-    $(kind+'-tab-status').textContent = needsAttention ? statusNames[task.status] || task.status : labels[kind];
-    $(kind+'-tab').classList.toggle('is-running',!!task && ['running','cancelling'].includes(task.status));
+  for (const [kind,label] of Object.entries(labels)) {
+    const task = state.tasks.find(t=>kind==='expand' ? expansionModules.includes(taskModule(t.kind)) : taskModule(t.kind)===kind);
+    const status = $(kind+(expansionModules.includes(kind)?'-summary-status':'-tab-status'));
+    const taskLabel = kind==='expand' && task ? kindNames[task.kind]+' · ' : '';
+    status.textContent = task && task.status!=='completed' ? taskLabel+(statusNames[task.status]||task.status) : label;
+    status.classList.toggle('is-running',!!task && ['running','cancelling'].includes(task.status));
   }
 }
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -262,6 +276,7 @@ function exportPapers(filters) {
   });
 }
 function exportFilterSummary(params) {
+  if(params.paperScope==='imported')return '仅导入论文'+(params.refreshMetadata?' · 已刷新论文信息':'');
   const scope=params.includeImported===false?'导入论文直接加入；新发现论文':params.includeImported?'包括导入论文，所有论文':'';
   return `${scope} relevance > ${params.relevanceThreshold ?? 0}；${prefilterSummary(params)}；${params.refreshMetadata?'刷新论文信息后导出':'现有数据初筛'}`;
 }
@@ -313,13 +328,23 @@ function authorReport(task) {
   return s ? `<section class="metadata-report" aria-label="末位作者筛选结果"><strong>末位作者累计引用量筛选</strong><p>检查 ${esc(s.checkedPapers)} 篇 · 初筛保留 ${esc(s.passedPapers)} 篇 · 引用量低于要求 ${esc(s.belowMinimumPapers)} 篇 · 作者信息或引用量未知 ${esc(s.unknownPapers)} 篇</p><small>未知数据不作为零引用处理；最终名单按补齐后的元数据核对全部条件。</small></section>` : '';
 }
 function taskFor(kind) { return state.tasks.find(task => task.kind === kind); }
+const inspectionScope = () => $('inspection-scope').value || 'imported';
+const snapshotScope = params => params.paperScope ?? 'screened';
+const inspectionScopeLabel = params => snapshotScope(params)==='imported' ?
+  '仅导入论文' : `筛选结果 · 阈值 ${params.relevanceThreshold??0}`;
+function inspectionOption(task) {
+  return `<option value="${esc(task.id)}">${esc(new Date(task.created*1000).toLocaleString())} · ${esc(task.stats?.papers??0)} 篇 · ${esc(inspectionScopeLabel(task.params))}</option>`;
+}
 function inspectionParams() {
-  return {strictPagination:$('strict-pagination').checked,refreshMetadata:$('refresh-export-metadata').checked,...exportFilters()};
+  const paperScope=inspectionScope();
+  return {paperScope,strictPagination:$('strict-pagination').checked,refreshMetadata:$('refresh-export-metadata').checked,
+    ...(paperScope==='screened'?exportFilters():{})};
 }
 function inspectionSignature(params) {
-  return JSON.stringify({relevanceThreshold:params.relevanceThreshold??0,strictPagination:!!params.strictPagination,
-    refreshMetadata:!!params.refreshMetadata,includeImported:!!params.includeImported,
-    groups:prefilterGroups(params).map(normalizePrefilterGroup)});
+  const paperScope=snapshotScope(params);
+  return JSON.stringify({paperScope,strictPagination:!!params.strictPagination,refreshMetadata:!!params.refreshMetadata,
+    ...(paperScope==='screened'?{relevanceThreshold:params.relevanceThreshold??0,includeImported:!!params.includeImported,
+      groups:prefilterGroups(params).map(normalizePrefilterGroup)}:{})});
 }
 function inspectionMatches() {
   try{return !!state.inspection&&inspectionSignature(state.inspection.params)===inspectionSignature(inspectionParams());}catch{return false;}
@@ -345,13 +370,13 @@ async function loadInspection(id, version=state.version) {
 function renderInspection() {
   const completed=state.tasks.filter(task=>task.kind==='inspect'&&task.status==='completed');
   $('inspection-picker').hidden=!completed.length;
-  $('inspection-select').innerHTML=completed.map(task=>`<option value="${esc(task.id)}">${esc(new Date(task.created*1000).toLocaleString())} · ${esc(task.stats?.papers??0)} 篇 · 阈值 ${esc(task.params.relevanceThreshold??0)}</option>`).join('');
+  $('inspection-select').innerHTML=completed.map(inspectionOption).join('');
   $('inspection-select').value=state.inspectionLoading||state.inspection?.taskId||completed[0]?.id||'';
   $('inspection-select').disabled=!!state.inspectionLoading;
   $('citation-graph').hidden=!state.inspection;
   $('inspection-error').textContent=state.inspectionError?`引用图载入失败：${state.inspectionError}`:'';
   $('retry-inspection').hidden=!state.inspectionError;
-  $('inspection-summary').textContent=state.inspection?`固定于 ${new Date(state.inspection.finalizedAt*1000).toLocaleString()} · ${exportFilterSummary(state.inspection.params)}；导出 ZIP 与此图名单一致。更新论文数据、编辑论文或重新评分后，请再次补全引用图。`:'';
+  $('inspection-summary').textContent=state.inspection?`固定于 ${new Date(state.inspection.finalizedAt*1000).toLocaleString()} · ${exportFilterSummary(state.inspection.params)}。导出 ZIP 与系统文献回顾可使用此名单。`:'';
   const running=taskFor('inspect')&&['running','cancelling'].includes(taskFor('inspect').status);
   $('inspection-status').textContent=running?'正在补全引用图；下方已有图仍为此前的查验结果。':state.inspectionLoading?'正在载入已保存的引用图…':state.inspectionError?'请重新载入引用图后导出。':!state.inspection?'先补全引用图，查验后再导出 ZIP。PDF 在导出 ZIP 时下载。':inspectionMatches()?'引用图已就绪。可查验论文与引用关系，再点击“导出 ZIP”下载清单和 PDF。':'当前条件与图中快照不同，请重新补全引用图后导出。';
 }
@@ -373,11 +398,11 @@ function setExtractionInputs(params={}) {
 function renderExtraction() {
   const inspections=state.tasks.filter(task=>task.kind==='inspect'&&task.status==='completed');
   const select=$('extract-inspection');
-  const selected=[state.extractInspectionId,state.inspection?.taskId,inspections[0]?.id]
-    .find(id=>inspections.some(task=>task.id===id));
-  select.innerHTML=inspections.length?inspections.map(task=>
-    `<option value="${esc(task.id)}">${esc(new Date(task.created*1000).toLocaleString())} · ${esc(task.stats?.papers??0)} 篇 · 阈值 ${esc(task.params.relevanceThreshold??0)}</option>`
-  ).join(''):'<option value="">请先在「筛选结果查验」补全引用图</option>';
+  const sameScope=inspections.filter(task=>snapshotScope(task.params)===inspectionScope());
+  const selected=(inspections.some(task=>task.id===state.extractInspectionId)?state.extractInspectionId:'') ||
+    (sameScope.some(task=>task.id===state.inspection?.taskId)?state.inspection.taskId:sameScope[0]?.id);
+  select.innerHTML=`<option value="" disabled>${inspections.length?'请选择查验结果':'请先在「引用图与导出」补全引用图'}</option>`+
+    inspections.map(inspectionOption).join('');
   select.value=selected||'';
 
   const locked=busy()||!state.workspace;
@@ -521,20 +546,21 @@ function renderPrefilter(filters, error='', dirty=false) {
 }
 function render() {
   const groups = lists(), ready = !!state.workspace?.importedIds.length && !unresolved().length;
+  const screened=inspectionScope()==='screened';
   $('delete-workspace').disabled = !state.workspace || busy();
   for (const id of ['workspace-select','workspace-name','new-workspace']) $(id).disabled = state.deletingWorkspace || state.workspaceRequest || state.savingPrefilter || state.savingScope;
   const includeImported=appliedPrefilter().includeImported;
   $('include-imported').disabled=busy()||!state.workspace;
-  $('scope-status').textContent=state.scopeError||(state.savingScope?'正在保存筛选范围…':(includeImported?'导入论文参与预筛选与 AI；仅导出通过全部筛选的论文。':'仅筛选新发现论文；导入论文直接加入最终导出，不受预筛选和 relevance 阈值限制。')+' 更改后自动保存到当前工作区。');
-  $('imported-scope-label').textContent=includeImported?'用户导入 · 参与筛选':'用户导入 · 直接导出';
+  $('scope-status').textContent=state.scopeError||(state.savingScope?'正在保存筛选范围…':(includeImported?'使用筛选结果时，导入论文也须满足预筛选条件和 relevance 阈值。':'使用筛选结果时，全部导入论文直接入选，只筛选新发现的论文。')+' 更改后自动保存到当前工作区。');
   $('scored-scope-label').textContent=includeImported?'AI 已评分的论文':'AI 已评分的新论文';
   $('filter-description').textContent='AI 对通过预筛选的论文记录实际 relevance 分数。来源与引用方向仅限制新发现论文；导入论文是否参与由全局选项控制。';
-  $('export-description').textContent=(includeImported?'查验通过预筛选且实际 AI relevance 严格高于阈值的论文。':'查验通过预筛选且 relevance 严格高于阈值的新发现论文，并加入全部导入论文。')+' 先补全引用图，再查验和导出同一份结果。';
+  $('inspection-screening').hidden=!screened;
+  $('inspection-scope-help').textContent=screened?'使用已应用的预筛选条件和 AI relevance 阈值确定名单。':'将当前工作区的导入论文固定为本次查验名单，引用图只显示这些论文之间的关系。';
   $('threshold-help').textContent=`${includeImported?'所有论文':'新发现论文'}只在 relevance > threshold 时入选，等于阈值时不入选；阈值为 1 时${includeImported?'没有论文入选':'仅导出导入论文'}。调整阈值无需重新调用 AI。`;
   $('confirm-delete-workspace').disabled = busy();
   $('cancel-delete-workspace').disabled = state.deletingWorkspace;
   let exportOptions, exportError = '';
-  try { exportOptions = exportFilters(); } catch (error) { exportError = error.message; }
+  if(screened)try { exportOptions = exportFilters(); } catch (error) { exportError = error.message; }
   let criteria, criteriaError='';
   try{criteria=prefilterFilters();}catch(error){criteriaError=error.message;}
   const dirty=!criteriaError&&JSON.stringify(criteria)!==JSON.stringify(appliedPrefilter());
@@ -547,23 +573,22 @@ function render() {
   $('imported-count').textContent = groups.imported.length;
   $('discovered-count').textContent = Object.values(state.workspace?.papers || {}).filter(p=>!p.imported).length;
   $('scored-count').textContent = groups.scored.length;
-  $('export-count').textContent = exportError ? '请检查导出筛选条件' : `${exportPapers(exportOptions).length} 篇论文（${exportOptions.includeImported?'':'新发现论文 '}relevance > ${exportOptions.relevanceThreshold}${exportOptions.includeImported?'':`；另含 ${groups.imported.length} 篇导入论文`}）`;
-  if (!exportError && exportOptions.groups.some(group=>group.minLastAuthorCitations !== null)) {
+  $('export-count').textContent = !screened ? `${state.workspace?.importedIds.length ?? 0} 篇导入论文` : exportError ? '请检查筛选条件和阈值' : `${exportPapers(exportOptions).length} 篇论文（${exportOptions.includeImported?'':'新发现论文 '}relevance > ${exportOptions.relevanceThreshold}${exportOptions.includeImported?'':`；另含 ${groups.imported.length} 篇导入论文`}）`;
+  if (exportOptions?.groups.some(group=>group.minLastAuthorCitations !== null)) {
     const pending = exportPapers({...exportOptions,groups:exportOptions.groups.map(group=>({...group,minLastAuthorCitations:null}))})
       .filter(p=>(!p.imported||exportOptions.includeImported)&&prefilterReasons(p,exportOptions).length&&(!p.lastAuthor?.authorId||!Number.isSafeInteger(p.lastAuthor.citationCount))).length;
     $('export-count').textContent = `当前已知符合 ${exportPapers(exportOptions).length} 篇 · ${pending} 篇末位作者引用量未知（补全引用图时查询并核对）`;
   }
-  $('export-filter-status').textContent = exportError||prefilterMessage;
+  const inspectionError=screened && (exportError||prefilterMessage);
+  $('export-filter-status').textContent = inspectionError||'';
   for (const id of ['import-single','import-csv']) $(id).disabled = busy() || !state.workspace;
   $('refresh-imported').disabled = busy() || !state.workspace?.importedIds.length;
   $('discover').disabled = busy() || !ready;
-  $('complete-graph').disabled = busy() || !ready || !!exportError || dirty;
-  $('export').disabled = busy() || !ready || !!exportError || dirty || !inspectionMatches() || !!state.inspectionLoading || !!state.inspectionError;
-  $('relevance-threshold').disabled = busy();
+  $('complete-graph').disabled = busy() || !ready || !!inspectionError;
+  $('export').disabled = busy() || !ready || !!inspectionError || !inspectionMatches() || !!state.inspectionLoading || !!state.inspectionError;
+  for(const id of ['relevance-threshold','inspection-scope','inspect-screened','strict-pagination','refresh-export-metadata'])$(id).disabled=busy();
   renderPrefilterControls();
-  $('strict-pagination').disabled = busy();
-  $('refresh-export-metadata').disabled = busy();
-  if (!exportError && $('refresh-export-metadata').checked) $('export-count').textContent += ' · 刷新前预估';
+  if (exportOptions && $('refresh-export-metadata').checked) $('export-count').textContent += ' · 刷新前预估';
   const oldSource = $('filter-source').value;
   $('filter-source').innerHTML = '<option value="">全部导入论文</option>' + groups.imported.map(p => `<option value="${esc(p.paperId)}">${esc(p.label)}</option>`).join('');
   $('filter-source').value = groups.imported.some(p=>p.paperId===oldSource) ? oldSource : '';
@@ -577,7 +602,7 @@ function render() {
   $('last-export-filters').hidden = exported?.status !== 'completed';
   if (exported?.status === 'completed') {
     $('download-export').href = '/api/exports/'+encodeURIComponent(exported.id);
-    $('download-export').textContent = `下载上次导出（阈值 ${exported.params.relevanceThreshold ?? 0}）`;
+    $('download-export').textContent = `下载上次导出（${inspectionScopeLabel(exported.params)}）`;
     $('last-export-filters').textContent = '上次导出条件：'+exportFilterSummary(exported.params);
     if (exported.snapshot) {
       $('download-snapshot').href = '/api/exports/'+encodeURIComponent(exported.id)+'/snapshot';
@@ -606,8 +631,11 @@ async function openWorkspace(id) {
   try {
     const [workspace,tasks] = await Promise.all([api('/api/workspaces/'+encodeURIComponent(id)),api('/api/tasks?workspaceId='+encodeURIComponent(id))]);
     if (version !== state.version) return;
-    const exported = tasks.find(t=>['inspect','export'].includes(t.kind))?.params || {};
-    const criteria=workspace.prefilter||{groups:prefilterGroups(exported).map(normalizePrefilterGroup)};
+    const inspection=tasks.find(task=>task.kind==='inspect'&&task.status==='completed');
+    const latest = tasks.find(t=>t.kind==='inspect')?.params;
+    const screened = tasks.find(t=>['inspect','export'].includes(t.kind)&&snapshotScope(t.params)==='screened')?.params || {};
+    const options=latest||screened;
+    const criteria=workspace.prefilter||{groups:prefilterGroups(screened).map(normalizePrefilterGroup)};
     state.workspace={...workspace,prefilter:criteria}; state.tasks=tasks; state.active=tasks.find(t=>['running','cancelling'].includes(t.status)) || null;
     const filter=tasks.find(t=>t.id===workspace.activeFilter) || tasks.find(t=>t.kind==='filter');
     setResearchQuestionInputs(filter?.params);
@@ -618,15 +646,15 @@ async function openWorkspace(id) {
     state.savingScope=false;state.scopeError='';
     state.inspection=null;state.inspectionLoading=null;state.inspectionError='';
     state.prefilterVenues=[];state.prefilterVenueCollection=null;
-    $('relevance-threshold').value=String(exported.relevanceThreshold ?? 0);
+    $('inspection-scope').value=latest?snapshotScope(latest):'imported';
+    $('relevance-threshold').value=String(screened.relevanceThreshold ?? 0);
     setPrefilterInputs(criteria);
     collectPrefilterVenues();
-    $('strict-pagination').checked=!!exported.strictPagination;
-    $('refresh-export-metadata').checked=!!exported.refreshMetadata;
+    $('strict-pagination').checked=!!options.strictPagination;
+    $('refresh-export-metadata').checked=!!options.refreshMetadata;
     $('workspace-select').value=id; $('history-panel').hidden=true;
     try { localStorage.setItem('paper-atlas-v2-workspace',id); } catch {}
     render();
-    const inspection=tasks.find(task=>task.kind==='inspect'&&task.status==='completed');
     if(inspection)loadInspection(inspection.id,version);
     if (state.active) monitor(state.active.id,version);
   } finally {
@@ -703,21 +731,22 @@ $('filter-form').onsubmit=event=>{
     sourceId:$('filter-source').value,direction:$('filter-direction').value||'all'});
 };
 $('complete-graph').onclick=()=>{
-  let filters;
-  try { filters=exportFilters(); } catch(error) { return notice(error.message); }
-  if(JSON.stringify(prefilterFilters())!==JSON.stringify(appliedPrefilter()))return notice('请先应用预筛选条件。');
-  return runAction('inspect',{strictPagination:$('strict-pagination').checked,refreshMetadata:$('refresh-export-metadata').checked,...filters});
+  try {
+    const {paperScope,strictPagination,refreshMetadata,relevanceThreshold}=inspectionParams();
+    if(paperScope==='screened'&&JSON.stringify(prefilterFilters())!==JSON.stringify(appliedPrefilter()))return notice('请先应用预筛选条件。');
+    return runAction('inspect',{paperScope,strictPagination,refreshMetadata,relevanceThreshold});
+  } catch(error) { return notice(error.message); }
 };
 $('export').onclick=()=>{
   if(busy()||!state.workspace)return;
   if(!inspectionMatches()||state.inspectionLoading||state.inspectionError)return notice('请先按当前条件补全引用图并载入查验结果。');
-  try{if(JSON.stringify(prefilterFilters())!==JSON.stringify(appliedPrefilter()))return notice('请先应用预筛选条件。');}catch(error){return notice(error.message);}
+  if(inspectionScope()==='screened'&&JSON.stringify(prefilterFilters())!==JSON.stringify(appliedPrefilter()))return notice('请先应用预筛选条件。');
   return runAction('export',{inspectionId:state.inspection.taskId});
 };
 $('inspection-select').onchange=()=>loadInspection($('inspection-select').value);
 $('retry-inspection').onclick=()=>loadInspection($('inspection-select').value);
 $('extract-check-login').onclick=checkCodexStatus;
-$('extract-inspection').onchange=()=>{state.extractInspectionId=$('extract-inspection').value;};
+$('extract-inspection').onchange=()=>{state.extractInspectionId=$('extract-inspection').value;renderExtraction();};
 $('extract-instruction-file').onchange=renderExtraction;
 $('extract-form').onsubmit=event=>{
   event.preventDefault();
@@ -734,6 +763,13 @@ $('extract-form').onsubmit=event=>{
   return runAction('extract',upload);
 };
 $('relevance-threshold').oninput=render;
+$('inspection-scope').onchange=()=>{state.extractInspectionId='';render();};
+$('inspect-screened').onclick=()=>{
+  $('inspection-scope').value='screened';
+  $('inspection-scope').onchange();
+  selectModule('export',{focus:true});
+};
+$('export-edit-threshold').onclick=()=>{selectModule('filter');$('relevance-threshold').focus();};
 const prefilterChanged=()=>{state.prefilterError='';state.prefilterVisible=100;render();};
 setPrefilterInputs(defaultPrefilter());
 $('add-prefilter-group').onclick=()=>{
@@ -773,11 +809,11 @@ $('include-imported').onchange=async()=>{
     if(version===state.version){$('include-imported').checked=appliedPrefilter().includeImported;state.scopeError='保存筛选范围失败：'+error.message;}
   }finally{if(version===state.version){state.savingScope=false;render();}}
 };
-for(const id of ['filter-edit-prefilter','export-edit-prefilter'])$(id).onclick=()=>selectModule('prefilter');
+for(const id of ['filter-edit-prefilter','export-edit-prefilter'])$(id).onclick=()=>selectModule('prefilter',{focus:true});
 $('prefilter-result-tabs').onclick=event=>{const button=event.target.closest('[data-prefilter-list]');if(button){state.prefilterList=button.dataset.prefilterList;state.prefilterVisible=100;render();}};
 $('prefilter-search').oninput=()=>{state.prefilterVisible=100;render();};
 $('prefilter-more').onclick=()=>{state.prefilterVisible+=100;render();};
-$('refresh-export-metadata').onchange=render;
+for(const id of ['refresh-export-metadata','strict-pagination'])$(id).onchange=render;
 $('filter-source').onchange=render;
 $('filter-direction').onchange=render;
 $('result-tabs').onclick=event=>{const button=event.target.closest('[data-list]');if(button){state.list=button.dataset.list;state.visible=100;renderLibrary();}};
@@ -793,9 +829,9 @@ $('module-tabs').onkeydown=event=>{
   const tab=event.target.closest('[data-module]');
   if(!tab || !['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
   event.preventDefault();
-  const kinds=Object.keys(moduleNames), current=kinds.indexOf(tab.dataset.module);
-  const index=event.key==='Home'?0:event.key==='End'?kinds.length-1:(current+(event.key==='ArrowRight'?1:-1)+kinds.length)%kinds.length;
-  selectModule(kinds[index],{focus:true});
+  const current=modules.indexOf(tab.dataset.module);
+  const index=event.key==='Home'?0:event.key==='End'?modules.length-1:(current+(event.key==='ArrowRight'?1:-1)+modules.length)%modules.length;
+  selectModule(modules[index],{focus:true});
 };
 window.addEventListener('hashchange',()=>selectModule(moduleFromHash(),{updateHash:false}));
 $('workspace-select').onchange=async()=>{try{await openWorkspace($('workspace-select').value);}catch(error){notice(error.message);}};

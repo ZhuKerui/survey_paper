@@ -14,12 +14,11 @@ uv run --cache-dir .uv-cache python app_v2.py
 
 ## 功能使用
 
-1. [导入论文、搜索引用与工作区操作](docs/workflow.md)：支持标题、标识符和 CSV 导入，发现一跳引用关系。
-2. [预筛选与 AI 筛选](docs/filtering.md)：按条件组筛选，保存研究问题与逐篇 relevance。
-3. [筛选结果查验](docs/workflow.md#5-筛选结果查验)：补全引用图，检查固定名单，再下载 PDF 并导出 ZIP。
-4. 在[系统文献回顾](docs/workflow.md#6-系统文献回顾)选择已完成的查验结果，用 ChatGPT 账号登录的 Codex 从 PDF 逐篇抽取并下载 JSON 汇总。
+1. [导入论文](docs/workflow.md#导入论文)，支持标题、标识符和 CSV。
+2. 在[引用图与导出](docs/workflow.md#引用图与导出)选择“仅导入论文”并补全引用图。查验后可导出含论文清单、引用边、BibTeX 及可下载 PDF 的 ZIP。
+3. 在[系统文献回顾](docs/workflow.md#系统文献回顾)选择已完成的查验结果，用 ChatGPT 账号登录的 Codex 从 PDF 逐篇抽取并下载 JSON 汇总。
 
-“包括导入 paper”默认关闭，导入论文直接加入导出；开启后导入论文也需满足元数据条件和 AI 阈值。具体判定见[全局筛选范围](docs/filtering.md#全局筛选范围)。
+需要扩充论文范围时，打开[扩充论文范围（可选）](docs/workflow.md#扩充论文范围可选)，依次展开搜索引用、预筛选和 AI 筛选。阈值在 AI 筛选中设置，之后可选择“使用筛选结果”补全引用图。
 
 ## 导出格式
 

@@ -203,21 +203,33 @@ class Service:
                         raise ValueError('严格分页补全必须是布尔值。')
                     if type(refresh) is not bool:
                         raise ValueError('刷新后导出必须是布尔值。')
-                    saved = workspace.get('prefilter', {})
-                    # Explicit legacy metadata criteria replace grouped criteria;
-                    # requests with only export options inherit all saved groups.
-                    if 'groups' not in params and any(key in params for key in prefilter_filters({})):
-                        saved = {key:value for key,value in saved.items() if key != 'groups'}
-                    if 'includeImported' in params and type(params['includeImported']) is not bool:
-                        raise ValueError('包括导入 paper 必须是布尔值。')
-                    filters = export_filters({**saved, **params, 'includeImported':saved.get('includeImported', False)})
-                    # Author metrics are resolved inside the resumable task. Unknown
-                    # authors must not disappear before we have a chance to query them.
-                    initial_filters = without_author_filter(filters)
-                    export_papers = [p for p in workspace['papers'].values() if
-                                     (p.matches_export_score(filters) if refresh else p.matches_export(initial_filters))]
+                    scope = params.get('paperScope', 'screened') if kind == 'inspect' else 'screened'
+                    if scope not in ('imported', 'screened'):
+                        raise ValueError('请选择有效的引用图论文范围。')
+                    explicit_scope = kind == 'inspect' and 'paperScope' in params
+                    if scope == 'imported':
+                        export_papers = [workspace['papers'][pid] for pid in dict.fromkeys(workspace['importedIds'])]
+                        filters = {}
+                    else:
+                        saved = workspace.get('prefilter', {})
+                        if explicit_scope:
+                            criteria = {**saved, 'relevanceThreshold':params.get('relevanceThreshold', 0)}
+                        else:
+                            # Legacy requests can replace grouped criteria with explicit flat fields.
+                            if 'groups' not in params and any(key in params for key in prefilter_filters({})):
+                                saved = {key:value for key,value in saved.items() if key != 'groups'}
+                            if 'includeImported' in params and type(params['includeImported']) is not bool:
+                                raise ValueError('包括导入 paper 必须是布尔值。')
+                            criteria = {**saved, **params}
+                        filters = export_filters({**criteria, 'includeImported':saved.get('includeImported', False)})
+                        # Resolve unknown author metrics inside the resumable task.
+                        initial_filters = without_author_filter(filters)
+                        export_papers = [p for p in workspace['papers'].values() if
+                                         (p.matches_export_score(filters) if refresh else p.matches_export(initial_filters))]
                     params = {'paperIds':[p.paper_id for p in export_papers],
                               'strictPagination':strict, 'refreshMetadata':refresh, **filters}
+                    if explicit_scope:
+                        params['paperScope'] = scope
             task = {'id':uuid.uuid4().hex, 'workspaceId':workspace_id, 'kind':kind, 'params':params,
                     'created':time.time(), 'status':'running', 'message':'正在准备…', 'error':'', 'warnings':[],
                     'progress':{'started':time.time(), 'updated':time.time(), 'done':0, 'total':0, 'unit':'篇'}}
@@ -813,10 +825,12 @@ class Service:
             return
         task_id = ctx.task['id']
         strict = ctx.task['params'].get('strictPagination', False)
+        imported_only = ctx.task['params'].get('paperScope') == 'imported'
         # Persist exclusions with the task so continuing it uses the same selection.
         excluded = {w['paperId']:w['message'] for w in ctx.task['warnings'] if w['kind'] == 'graphExcluded'}
+        unavailable = {w['paperId'] for w in ctx.task['warnings'] if w['kind'] == 'graphUnavailable'}
         papers = self.store.export_papers(ctx.task['id'])
-        filters = export_filters(ctx.task['params'])
+        filters = export_filters({'includeImported':False} if imported_only else ctx.task['params'])
         if ctx.task['params']['refreshMetadata']:
             pending = self.store.export_papers(ctx.task['id'], pending_refresh=True)
             ctx.plan(len(pending))
@@ -847,25 +861,28 @@ class Service:
             'papersWithNewEdges':0, 'newInternalEdges':0, 'skippedDirections':0})
         graph_total = ctx.task['progress']['done']+len(papers)+len(excluded)+1
         ctx.plan(graph_total, '项')
-        if excluded:
-            ctx.step(len(excluded))
+        if excluded or unavailable:
+            ctx.step(len(excluded) + len(unavailable))
 
         by_id = {p.paper_id:p for p in papers}
-        def exclude_graph(pid, reason):
+        def unavailable_graph(pid, reason):
             ctx.check()
             paper = by_id[pid]
             message = f'《{paper.title or paper.label or pid}》：{reason}'
-            ctx.warning(pid, message, 'graphExcluded')
-            excluded[pid] = message
+            if imported_only:
+                ctx.warning(pid, message + ' 已保留论文和此前已知的引用关系。', 'graphUnavailable')
+            else:
+                ctx.warning(pid, message, 'graphExcluded')
+                excluded[pid] = message
             ctx.step()
 
         unavailable_handlers = {
-            'on_missing':lambda pid:exclude_graph(pid, 'Semantic Scholar 未返回该论文的引用数据。'),
-            'on_mismatch':lambda pid:exclude_graph(pid, 'Semantic Scholar 返回的 paperId 与请求不一致。'),
-        } if strict and ctx.task['kind'] == 'inspect' else {}
+            'on_missing':lambda pid:unavailable_graph(pid, 'Semantic Scholar 未返回该论文的引用数据。'),
+            'on_mismatch':lambda pid:unavailable_graph(pid, 'Semantic Scholar 返回的 paperId 与请求不一致。'),
+        } if imported_only or strict and ctx.task['kind'] == 'inspect' else {}
         # Collect the entire batch graph BEFORE pagination, so cross-paper duplicates
         # never inflate the measured benefit of later supplemental requests.
-        batch = self.client.graphs(papers, True, ctx,
+        batch = self.client.graphs([p for p in papers if p.paper_id not in unavailable], True, ctx,
             lambda pid,data:self._merge_graph(workspace_id, pid, data, ctx),
             strict_pagination=False, **unavailable_handlers)
         papers = [p for p in papers if p.paper_id not in excluded]

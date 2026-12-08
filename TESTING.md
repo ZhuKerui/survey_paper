@@ -4,6 +4,20 @@
 
 使用说明见[文档目录](docs/README.md)，现行验证命令与数据隔离方式见[开发与测试](docs/development.md)。
 
+## 2026-12-08 · 独立的扩充论文范围页面
+
+- `node tests_v2/test_frontend.cjs`、`node tests_v2/test_theme.cjs`、`node tests_v2/test_graph.cjs`、`node --check static_v2/app.js`、`node --check static_v2/graph.js`、`node --check tests_v2/test_browser.cjs` 和 `git diff --check` 通过，日志位于 `/tmp/paper-atlas-expansion-page-js.log`。
+- `node tests_v2/test_browser.cjs --spawn /tmp/paper-atlas-expansion-page-verified /opt/homebrew/lib/node_modules/@playwright/cli/node_modules/playwright` 通过。覆盖四个页面的顺序、子模块独立折叠及表单保留、键盘访问、历史地址和查验页快捷入口。另在 390px 浅色主题检查了折叠状态和阈值控件。截图和模拟下载位于命令指定的输出目录，日志位于 `/tmp/paper-atlas-expansion-page-verified.log` 与 `/tmp/paper-atlas-expansion-page-light.log`。
+- `uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v` 的 296 项通过，日志位于 `/tmp/paper-atlas-expansion-page-python.log`。验收使用 `Harness` 和 `preview_server.py` 的模拟 API、临时数据库及导出目录。
+
+## 2026-12-08 · 仅导入论文的查验与系统文献回顾
+
+- `uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v` 的 296 项通过，日志位于 `/tmp/paper-atlas-review-scope-python-final.log`。覆盖仅导入范围忽略已有发现和筛选条件、严格分页保留引用数据缺失的导入论文、续跑使用原名单，以及筛选范围使用服务端已保存条件。
+- `node tests_v2/test_frontend.cjs`、`node tests_v2/test_theme.cjs`、`node tests_v2/test_graph.cjs`、`node --check static_v2/app.js`、`node --check static_v2/graph.js`、`node --check tests_v2/test_browser.cjs` 和 `git diff --check` 通过。日志位于 `/tmp/paper-atlas-review-scope-js.log`。
+- `node tests_v2/test_browser.cjs --spawn /tmp/paper-atlas-review-scope-browser-verified /opt/homebrew/lib/node_modules/@playwright/cli/node_modules/playwright` 通过。验证导入后直接补图和抽取、同工作区已有 AI 评分及未应用草稿时仍可按导入范围查验、两种范围切换、键盘操作、深浅主题和 390px 布局。截图、16 份 ZIP 和抽取 JSON 位于命令指定的输出目录，日志位于 `/tmp/paper-atlas-review-scope-browser-verified.log`。
+- `python3 /tmp/paper-atlas-review-scope-check-archives.py /tmp/paper-atlas-review-scope-browser-verified` 通过，核对 ZIP 完整性、三份论文清单的顺序和引用边范围，以及查验导出与抽取汇总的论文顺序。日志位于 `/tmp/paper-atlas-review-scope-archives.log`。
+- 验收使用 `Harness`、`FakeHTTP` 和 `preview_server.py` 的临时数据库与导出目录，模拟 Semantic Scholar、PDF 下载、AI 筛选及 Codex 抽取。
+
 ## 2026-12-07 · BibTeX 检索与 ZIP 导出
 
 - `uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v` 的 293 项通过。覆盖按标题导入、候选确认、双向引用及分页恢复、保留已有条目、查验快照冻结、重复引用键与空 `.bib`。日志位于 `/tmp/paper-atlas-bibtex.WdX4vJ/python-final.log`。

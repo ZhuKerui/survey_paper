@@ -1,6 +1,6 @@
 # 导出格式
 
-[文档目录](README.md) · [查验与导出操作](workflow.md#5-筛选结果查验)
+[文档目录](README.md) · [查验与导出操作](workflow.md#引用图与导出)
 
 ZIP 包含以下五个清单文件，并在有成功下载的 PDF 时包含 `papers/` 文件夹。三份论文 CSV / JSON 清单使用相同的最终名单与顺序，可通过 paperId 关联。引用文件仅保留两端均在最终名单中的边，去重并排除自引用。
 
@@ -29,7 +29,7 @@ PDF 优先使用 Semantic Scholar 原始链接，其次尝试已记录的 PDF �
 简称,论文标题,论文链接,paperId,citation number,date,relevance
 ```
 
-CSV 使用带 BOM 的 UTF-8、CRLF 行结束，并转义引号和多行摘要。`citation number` 为非负整数，未知时留空；`date` 为实际发表/修订日期，保留已知较晚的论文日期，缺失时留空；`relevance` 为百分比。
+CSV 使用带 BOM 的 UTF-8、CRLF 行结束，并转义引号和多行摘要。`citation number` 为非负整数，未知时留空；`date` 为实际发表/修订日期，保留已知较晚的论文日期，缺失时留空；`relevance` 为百分比。“仅导入论文”范围内统一使用 100% 表示直接纳入，论文库中的实际 AI 评分保留原值。
 
 两份论文 CSV 均可重新导入，省略的元数据会补查。兼容旧的三列、六列、八列和九列 CSV；旧 CSV 的其他链接按单元格内换行分隔，列名支持 `其他链接` / `其它链接` / `otherLinks` / `other_links` / `other links`。
 

@@ -85,38 +85,70 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     assert.equal(await themeSwitch.isVisible(),true);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true);
     await page.setViewportSize({width:1440,height:1050});
+    const expansionModules=['discover','prefilter','filter'];
     const selectModule=async kind=>{
-      await page.locator('#'+kind+'-tab').click();
+      const submodule=expansionModules.includes(kind), parent=submodule?'expand':kind;
+      await page.locator('#'+parent+'-tab').click();
       assert.equal(await page.locator('[role="tabpanel"]:visible').count(),1);
-      assert.equal(await page.locator('#'+kind+'-module').isVisible(),true);
-      assert.equal(await page.locator('#'+kind+'-tab').getAttribute('aria-selected'),'true');
-      assert.equal(new URL(page.url()).hash,'#'+kind+'-module');
+      assert.equal(await page.locator('#'+parent+'-module').isVisible(),true);
+      assert.equal(await page.locator('#'+parent+'-tab').getAttribute('aria-selected'),'true');
+      assert.equal(new URL(page.url()).hash,'#'+parent+'-module');
+      if(submodule){
+        const details=page.locator('#'+kind+'-module');
+        if(!(await details.evaluate(el=>el.open)))await page.locator('#'+kind+'-toggle').click();
+        assert.equal(await details.evaluate(el=>el.open),true);
+      }
     };
     assert.equal(await page.locator('[role="tabpanel"]:visible').count(),1);
     assert.equal(await page.locator('#import-module').isVisible(),true);
-    assert.deepEqual(await page.locator('#module-tabs [data-module]').evaluateAll(nodes=>nodes.map(node=>node.dataset.module)),['import','discover','prefilter','filter','export','extract']);
+    assert.deepEqual(await page.locator('#module-tabs [data-module]').evaluateAll(nodes=>nodes.map(node=>node.dataset.module)),['import','expand','export','extract']);
     assert.equal(await page.locator('#export-module #min-citations').count(),0);
     assert.equal(await page.locator('#prefilter-module #min-citations').count(),1);
     assert.equal(await page.locator('#include-imported').count(),1);
     assert.equal(await page.locator('#include-imported').isChecked(),false);
     // Keyboard navigation, browser history, deep links and unsaved form state.
     await page.locator('#paper-title').fill('保留未提交的标题');
-    await selectModule('filter');await page.locator('#filter-query').fill('保留研究问题');
-    await page.locator('#filter-tab').focus();await page.keyboard.press('ArrowRight');
-    assert.equal(await page.locator('#export-tab').evaluate(el=>el===document.activeElement),true);
+    await selectModule('expand');
+    assert.deepEqual(await page.locator('#expand-module > details').evaluateAll(nodes=>nodes.map(node=>[node.id,node.open])),
+      [['discover-module',false],['prefilter-module',false],['filter-module',false]]);
+    await page.locator('#module-workspace').screenshot({path:path.join(output,'expansion-collapsed-desktop.png')});
+    await page.setViewportSize({width:390,height:844});
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true);
+    await page.locator('#module-workspace').screenshot({path:path.join(output,'expansion-collapsed-mobile.png')});
+    await page.setViewportSize({width:1440,height:1050});
+    await page.locator('#discover-toggle').press('Enter');
+    await page.locator('#prefilter-toggle').press('Enter');
+    await page.locator('#filter-toggle').press('Space');
+    await page.locator('#filter-query').fill('保留研究问题');
+    assert.equal(await page.locator('#expand-module > details[open]').count(),3,'Each submodule opens independently');
+    await page.locator('#filter-toggle').press('Space');
+    assert.equal(await page.locator('#filter-query').isVisible(),false);
+    assert.equal(await page.locator('#prefilter-form').isVisible(),true);
+    await page.locator('#filter-toggle').press('Enter');
+    assert.equal(await page.locator('#filter-query').inputValue(),'保留研究问题');
+    await page.locator('#export-tab').focus();await page.keyboard.press('ArrowLeft');
+    assert.equal(await page.locator('#expand-tab').evaluate(el=>el===document.activeElement),true);
     await page.keyboard.press('Home');
     assert.equal(await page.locator('#paper-title').inputValue(),'保留未提交的标题');
     await page.keyboard.press('End');
     assert.equal(await page.locator('#extract-tab').evaluate(el=>el===document.activeElement),true);
+    await page.keyboard.press('Home');
+    await page.keyboard.press('ArrowRight');await page.keyboard.press('ArrowRight');await page.keyboard.press('ArrowRight');
+    assert.equal(await page.locator('#extract-tab').evaluate(el=>el===document.activeElement),true);
     assert.equal(await page.locator('#extract').isEnabled(),false);
     await page.goBack();
-    await page.waitForFunction(()=>state.module==='import');
+    await page.waitForFunction(()=>state.module==='export');
     await page.goForward();await page.waitForFunction(()=>state.module==='extract');
     await page.reload();await page.waitForFunction(()=>state.workspace&&state.module==='extract');
     assert.equal(await page.locator('#extract-module').isVisible(),true);
-    await page.evaluate(()=>scrollTo({top:document.body.scrollHeight,behavior:'instant'}));
-    await selectModule('filter');
-    assert.equal(await page.evaluate(()=>document.getElementById('filter-module').getBoundingClientRect().top>=document.getElementById('module-tabs').getBoundingClientRect().bottom),true,'Switching from a long panel reveals the new module heading');
+    await page.evaluate(()=>{location.hash='#filter-module';});
+    await page.waitForFunction(()=>state.module==='expand'&&document.getElementById('filter-module').open);
+    await page.reload();await page.waitForFunction(()=>state.workspace&&state.module==='expand');
+    assert.equal(await page.locator('#filter-query').isVisible(),true,'A previous tab URL opens the matching submodule after reload');
+    await page.locator('#filter-edit-prefilter').click();
+    assert.equal(new URL(page.url()).hash,'#prefilter-module');
+    assert.equal(await page.locator('#prefilter-toggle').evaluate(el=>el===document.activeElement),true);
+    assert.equal(await page.evaluate(()=>document.getElementById('prefilter-toggle').getBoundingClientRect().top>=document.getElementById('module-tabs').getBoundingClientRect().bottom),true,'A submodule shortcut reveals the heading below the sticky tabs');
     await selectModule('import');
     await page.locator('#workspace-name').fill('Browser acceptance');
     await page.locator('#new-workspace').click();
@@ -139,12 +171,22 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
       }
     };
     const setIncludeImported=async value=>{
+      const previous=await page.evaluate(()=>state.module);
+      await selectModule('prefilter');
       await page.locator('#include-imported').setChecked(value);
       await page.waitForFunction(value=>!state.savingScope&&appliedPrefilter().includeImported===value,value);
+      await selectModule(previous);
     };
-    const prepareGraph=async()=>{
-      await applyPrefilter();
+    const fillThreshold=async value=>{
+      const previous=await page.evaluate(()=>state.module);
+      await selectModule('filter');
+      await page.locator('#relevance-threshold').fill(value);
+      await selectModule(previous);
+    };
+    const prepareGraph=async (scope='screened')=>{
+      if(scope==='screened')await applyPrefilter();
       await selectModule('export');
+      await page.locator('#inspection-scope').selectOption(scope);
       await page.locator('#complete-graph').click();
       const task=await waitTask('inspect');
       await page.waitForFunction(id=>state.inspection?.taskId===id&&!state.inspectionLoading,task.id);
@@ -185,12 +227,33 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     await page.waitForFunction(id=>state.workspace.papers[id].label==='原始 A · 已补充',A);
     assert.match(await importedRow.innerText(),/原始 A · 已补充/);
     assert.equal(await importedRow.locator('.import-venue').innerText(),'Manually updated venue');
-    await download('seeds-only.zip');
+    await selectModule('export');
+    assert.equal(await page.locator('#inspection-scope').inputValue(),'imported');
+    assert.equal(await page.locator('#export-count').innerText(),'2 篇导入论文');
+    assert.equal(await page.locator('#inspection-screening').isVisible(),false);
+    const importInspection=await prepareGraph('imported');
+    assert.deepEqual(importInspection.params.paperIds,[A,B]);
+    assert.equal(importInspection.params.relevanceThreshold,undefined);
+    await selectModule('extract');
+    await page.waitForFunction(()=>state.codexStatus?.ready);
+    assert.equal(await page.locator('#extract-inspection').inputValue(),importInspection.id);
+    await page.locator('#extract-instruction-file').setInputFiles({
+      name:'imports-only.md',mimeType:'text/markdown',buffer:Buffer.from('返回论文标题。')
+    });
+    await page.locator('#extract').click();
+    const importExtraction=await waitTask('extract');
+    const importSummary=await (await page.request.get(base+'/api/extractions/'+importExtraction.id)).json();
+    assert.deepEqual(importSummary.papers.map(paper=>paper.paperId),[A,B]);
+    assert.equal(importExtraction.stats.extracted,2);
+    assert.equal(await page.evaluate(()=>state.tasks.some(task=>['discover','filter','export'].includes(task.kind))),false);
+    await selectModule('export');
+    await downloadPrepared('seeds-only.zip');
     const pdfExport=await page.evaluate(()=>state.tasks.find(task=>task.kind==='export'));
     assert.deepEqual(pdfExport.stats.pdf,{available:2,downloaded:2,failed:0});
     const pdfSnapshot=await (await page.request.get(base+'/api/exports/'+pdfExport.id+'/snapshot')).json();
     assert.deepEqual(Object.fromEntries(pdfSnapshot.pdfDownloads.map(item=>[item.paperId,item.filename])),{[A]:'原始 A · 已补充.pdf',[B]:'原始 B.pdf'});
     assert.deepEqual(Object.fromEntries(pdfSnapshot.pdfDownloads.map(item=>[item.paperId,item.source])),{[A]:'semanticScholar',[B]:'arxiv'});
+    await page.getByText('ZIP 内容',{exact:true}).click();
     assert.match(await page.locator('.export-schema').innerText(),/papers\/简称.pdf/);
     assert.match(await page.locator('.export-schema').innerText(),/papers\.bib/);
 
@@ -237,6 +300,7 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     await page.locator('[data-prefilter-list="included"]').click();
     await applyPrefilter();
     await page.reload();await page.waitForFunction(()=>state.workspace?.prefilter?.groups?.[0].requireAbstract===true&&!state.workspaceRequest);
+    await selectModule('prefilter');
     assert.equal(await page.locator('#prefilter-included').innerText(),'1');
     await selectModule('filter');await page.locator('#filter-query').fill('Prefilter acceptance');
     await page.locator('#judgments').fill('3');await page.locator('#filter').click();
@@ -256,6 +320,7 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     assert.equal(await page.locator('.prefilter-group').count(),3);
     await applyPrefilter();
     await page.reload();await page.waitForFunction(()=>state.workspace?.prefilter?.groups?.length===3&&!state.workspaceRequest);
+    await selectModule('prefilter');
     assert.equal(await page.locator('#min-citations-1').inputValue(),'0');
     assert.equal(await page.locator('#require-abstract').isChecked(),true);
     assert.equal(await page.locator('#prefilter-included').innerText(),'2');
@@ -312,13 +377,22 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     const scoredCard=page.locator('#papers .paper').filter({has:page.locator('.paper-id',{hasText:D})});
     assert.match(await scoredCard.innerText(),/relevance 0.3333.*相关率 33.3%/);
     assert.doesNotMatch(await page.locator('#papers').innerText(),/筛选通过|不通过/);
+    await fillThreshold('');
+    await selectModule('prefilter');await page.locator('#require-abstract').check();
+    const narrowedToImports=await prepareGraph('imported');
+    assert.deepEqual(narrowedToImports.params.paperIds,[A,B]);
+    assert.equal(narrowedToImports.stats.papers,2,'Scored discoveries and unsaved filters leave the imported-only graph unchanged');
+    await selectModule('prefilter');await page.locator('#require-abstract').uncheck();
+    await fillThreshold('0');
+    await selectModule('filter');await page.locator('#inspect-screened').click();
+    assert.equal(await page.locator('#inspection-scope').inputValue(),'screened');
     assert.equal(await page.locator('#export-count').innerText(),'3 篇论文（新发现论文 relevance > 0；另含 2 篇导入论文）');
     await download('threshold-zero.zip');
-    await page.locator('#relevance-threshold').fill(String(1/3));
+    await fillThreshold(String(1/3));
     assert.equal(await page.locator('#export-count').innerText(),'2 篇论文（新发现论文 relevance > 0.3333333333333333；另含 2 篇导入论文）');
-    await page.locator('#relevance-threshold').fill('1');
+    await fillThreshold('1');
     assert.equal(await page.locator('#export-count').innerText(),'2 篇论文（新发现论文 relevance > 1；另含 2 篇导入论文）');
-    await page.locator('#relevance-threshold').fill('0.5');
+    await fillThreshold('0.5');
     await download('threshold-half.zip');
     assert.equal(await page.evaluate(()=>state.tasks.find(t=>t.kind==='export').params.relevanceThreshold),0.5);
     assert.equal(await page.evaluate(()=>state.tasks.find(t=>t.kind==='export').stats.papers),2);
@@ -354,14 +428,14 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     assert.equal(await page.locator('#relevance-threshold').inputValue(),'0.5');
     assert.match(await page.locator('#download-export').innerText(),/阈值 0.5/);
     assert.equal(await page.locator('#discover-task .metadata-report').count(),0);
-    for(const kind of ['import','discover','prefilter','filter','export']){
+    for(const kind of ['import','expand','discover','prefilter','filter','export']){
       await selectModule(kind);
       await page.locator('#'+kind+'-module').screenshot({path:path.join(output,kind+'-desktop.png')});
       await page.evaluate(()=>scrollTo({top:0,behavior:'instant'}));
       await page.screenshot({path:path.join(output,kind+'-page-desktop.png'),fullPage:true});
     }
     await page.setViewportSize({width:390,height:844});
-    for(const kind of ['import','discover','prefilter','filter','export']){
+    for(const kind of ['import','expand','discover','prefilter','filter','export']){
       await selectModule(kind);
       await page.locator('#'+kind+'-module').screenshot({path:path.join(output,kind+'-mobile.png')});
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true,'No mobile horizontal overflow in '+kind);
@@ -429,22 +503,22 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     await selectModule('export');await download('imports-checked.zip');
     let scopedExport=await page.evaluate(()=>state.tasks.find(t=>t.kind==='export'));
     assert.equal(scopedExport.stats.papers,1);assert.equal(scopedExport.params.includeImported,true);
-    await setIncludeImported(false);await page.locator('#relevance-threshold').fill('1');
+    await setIncludeImported(false);await fillThreshold('1');
     await download('imports-unchecked.zip');
     scopedExport=await page.evaluate(()=>state.tasks.find(t=>t.kind==='export'));
     assert.equal(scopedExport.stats.papers,3);assert.equal(scopedExport.params.includeImported,false);
     const scopeRoute=base+'/api/workspaces/'+await page.evaluate(()=>state.workspace.id)+'/prefilter';
     await page.route(scopeRoute,route=>route.fulfill({status:400,contentType:'application/json',body:JSON.stringify({error:'scope browser test failure'})}));
-    await page.locator('#include-imported').check();
+    await selectModule('prefilter');await page.locator('#include-imported').check();
     await page.waitForFunction(()=>!state.savingScope&&!!state.scopeError);
     assert.equal(await page.locator('#include-imported').isChecked(),false);
     assert.match(await page.locator('#scope-status').innerText(),/scope browser test failure/);
     await page.unroute(scopeRoute);await setIncludeImported(true);
-    await page.locator('#relevance-threshold').fill('0');
+    await fillThreshold('0');
     await page.reload();await page.waitForFunction(()=>state.workspace?.name==='Imported scope acceptance'&&!state.workspaceRequest);
     assert.equal(await page.locator('#include-imported').isChecked(),true);
     assert.equal(await page.evaluate(()=>exportPapers().length),0,'Reload restores the last export threshold of 1');
-    await page.locator('#relevance-threshold').fill('0');
+    await fillThreshold('0');
     assert.equal(await page.evaluate(()=>exportPapers().length),1);
     await selectModule('prefilter');
     await page.setViewportSize({width:1440,height:1050});await page.screenshot({path:path.join(output,'include-imported-desktop.png'),fullPage:true});
@@ -460,7 +534,8 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     await page.locator('#import-csv').click();await waitTask('import');
     await selectModule('export');
     assert.equal(await page.locator('#include-imported').isChecked(),false,'Import scope is isolated per workspace');
-    assert.equal(await page.locator('#export-count').innerText(),'5 篇论文（新发现论文 relevance > 0；另含 5 篇导入论文）');
+    assert.equal(await page.locator('#export-count').innerText(),'5 篇导入论文');
+    await page.locator('#inspection-scope').selectOption('screened');
     await setIncludeImported(true);
     assert.equal(await page.evaluate(()=>exportPapers().length),0);
     await selectModule('filter');await page.locator('#filter-query').fill('Metadata fixture import scoring');
@@ -612,6 +687,7 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     await page.locator('#prefilter-search').fill('');await applyPrefilter();
     const venueWorkspaceId=await page.evaluate(()=>state.workspace.id);
     await page.reload();await page.waitForFunction(()=>state.workspace?.name==='Venue filter acceptance'&&!state.workspaceRequest);
+    await selectModule('prefilter');
     await page.locator('#venue-summary').click();await page.locator('#venue-summary-1').click();
     await page.locator('#venue-options input:checked').first().waitFor();await page.locator('#venue-options-1 input:checked').first().waitFor();
     assert.equal(await page.locator('#venue-options input:checked').count(),2);
@@ -705,7 +781,7 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     await selectModule('discover');await page.locator('#discover').click();await waitTask('discover');
     await selectModule('filter');await page.locator('#filter-query').fill('查验智能体研究的真实引用关系。');
     await page.locator('#filter').click();await waitTask('filter');
-    assert.match(await page.locator('#export-tab').innerText(),/筛选结果查验/);
+    assert.match(await page.locator('#export-tab').innerText(),/引用图与导出/);
     const prepared=await prepareGraph();
     assert.equal(prepared.stats.papers,17);
     await page.waitForFunction(()=>state.graphView.iteration>=180);
@@ -757,9 +833,13 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     await page.reload();
     await page.waitForFunction(id=>state.inspection?.taskId===id&&!state.workspaceRequest,originalGraphId);
     assert.equal(await page.locator('#citation-graph').isVisible(),true,'Reload restores the saved inspection');
+    await page.locator('#export-edit-threshold').click();
+    assert.equal(await page.locator('#expand-tab').getAttribute('aria-selected'),'true');
+    assert.equal(await page.locator('#relevance-threshold').evaluate(el=>el===document.activeElement),true);
     await page.locator('#relevance-threshold').fill('0.5');
+    await selectModule('export');
     assert.equal(await page.locator('#export').isDisabled(),true,'Changed conditions require graph preparation');
-    await page.locator('#relevance-threshold').fill('0');
+    await fillThreshold('0');
     await page.setViewportSize({width:1440,height:1050});
     await selectModule('extract');
     await page.waitForFunction(()=>state.codexStatus?.ready);
@@ -820,7 +900,7 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     assert.equal(linked.params.inspectionId,originalGraphId);
     const linkedSnapshot=await (await page.request.get(base+'/api/exports/'+linked.id+'/snapshot')).json();
     assert.equal(linkedSnapshot.inspectionSha256,await page.evaluate(()=>state.inspection.sha256));
-    await setIncludeImported(true);await page.locator('#relevance-threshold').fill('1');
+    await setIncludeImported(true);await fillThreshold('1');
     await prepareGraph();
     assert.equal(await page.locator('#graph-no-nodes').isVisible(),true);
     assert.equal(await page.locator('#graph-paper-list .graph-paper').count(),0);

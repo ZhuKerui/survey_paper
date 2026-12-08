@@ -66,7 +66,8 @@ class Store:
         workspace = json.loads(row[0])
         workspace.pop('cacheGeneration', None)
         if 'prefilter' not in workspace:
-            previous = next((task['params'] for task in self.list_tasks(workspace_id) if task['kind'] == 'export'), {})
+            previous = next((task['params'] for task in self.list_tasks(workspace_id)
+                             if task['kind'] == 'export' and task['params'].get('paperScope') != 'imported'), {})
             workspace['prefilter'] = prefilter_filters(previous)
         for row in workspace.get('imports', []):
             if 'candidates' in row:

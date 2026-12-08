@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from tests_v2.support import Harness, PDFResponse, A, B, C, D, record
+from tests_v2.support import Harness, PDFResponse, A, B, C, D, E, record
 from tests_v2.test_api import error
 from paper_atlas_v2.workflow import Service
 
@@ -71,6 +71,72 @@ class InspectionTests(unittest.TestCase):
         self.assertEqual(snapshot['decisions'], source['decisions'])
         self.assertEqual(snapshot['inspectionSha256'], source['sha256'])
         self.assertEqual(self.h.store.export_snapshot(inspection['id'], final=True), source)
+
+    def test_imported_scope_freezes_only_imported_ids_even_with_scored_discoveries(self):
+        self.h.import_ids(B, A, B)
+        self.h.run('discover')
+        self.h.store.edit_paper(self.h.id, C, lambda p:p.set_assessment({'relevant':True}))
+        self.h.service.save_prefilter(self.h.id, {'includeImported':True, 'minCitations':9999})
+        self.h.http.calls.clear()
+
+        task, graph = self.inspect(paperScope='imported', refreshMetadata=True,
+                                   relevanceThreshold='unused', groups=[], paperIds=[C])
+
+        self.assertEqual(task['params'], {'paperScope':'imported', 'refreshMetadata':True,
+                                         'strictPagination':False, 'paperIds':[B,A]})
+        self.assertEqual([p['paperId'] for p in graph['papers']], [B,A])
+        self.assertEqual(graph['edges'], [{'source':A, 'target':B}])
+        batches = [call for call in self.h.http.calls if call['path'] == '/paper/batch']
+        self.assertEqual(len(batches), 2)
+        self.assertTrue(all(call['payload']['ids'] == [B,A] for call in batches))
+        self.assertEqual(set(self.h.get()['papers']), {A,B,C,D})
+
+        _, screened = self.inspect(paperScope='screened', groups=[{}], includeImported=False)
+        self.assertEqual(screened['papers'], [], 'The screened scope uses server-side saved criteria')
+        self.h.service.save_prefilter(self.h.id, {'minCitations':None})
+        _, screened = self.inspect(paperScope='screened')
+        self.assertEqual([p['paperId'] for p in screened['papers']], [C])
+        with self.assertRaisesRegex(ValueError, '论文范围'):
+            self.h.run('inspect', {'paperScope':'all'})
+
+    def test_imported_scope_keeps_papers_when_the_graph_batch_lacks_valid_records(self):
+        self.h.import_ids(A, B, D)
+        self.h.run('discover')
+        del self.h.http.records[A]
+        self.h.http.aliases[B] = D
+
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                task, graph = self.inspect(paperScope='imported', strictPagination=strict)
+                self.assertEqual([p['paperId'] for p in graph['papers']], [A,B,D])
+                self.assertIn({'source':A, 'target':B}, graph['edges'])
+                self.assertEqual([w['paperId'] for w in graph['warnings'] if w['kind']=='graphUnavailable'], [A,B])
+                self.assertEqual(task['stats']['excludedAfterRefresh'], 0)
+
+    def test_imported_scope_continues_with_its_original_list_and_unavailable_graph_warnings(self):
+        self.h.http.truncate[B,'references'] = 0
+        self.h.import_ids(A, B, D)
+        missing_record = self.h.http.records.pop(A)
+
+        def fail_page(call):
+            if call['path'] == f'/paper/{B}/references':
+                raise error(503)
+
+        self.h.http.hook = fail_page
+        task = self.h.run('inspect', {'paperScope':'imported', 'strictPagination':True})
+        self.assertEqual(task['status'], 'failed')
+        self.h.http.hook = None
+        self.h.http.records[A] = missing_record
+        self.h.import_ids(E)
+        self.h.http.calls.clear()
+
+        resumed = self.h.service.resume(task['id'], background=False)
+
+        self.assertEqual(resumed['status'], 'completed', resumed['error'])
+        graph = self.h.service.inspection_graph(task['id'])
+        self.assertEqual([p['paperId'] for p in graph['papers']], [A,B,D])
+        self.assertEqual([w['paperId'] for w in graph['warnings'] if w['kind']=='graphUnavailable'], [A])
+        self.assertEqual([c['path'] for c in self.h.http.calls], [f'/paper/{B}/references'])
 
     def test_linked_export_rejects_other_workspace_wrong_kind_unfinished_and_invalid_sources(self):
         self.h.import_ids(A)

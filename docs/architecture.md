@@ -38,8 +38,8 @@ Paper Atlas v2 的 HTTP 入口为 `app_v2.py`。后端保持标准库实现，�
 
 ## 查验与导出边界
 
-1. `Service.start()` 根据服务端已保存条件冻结范围与论文副本。
-2. `inspect` 任务补充元数据、作者和引用关系，最终复核后由 `Store` 保存不可变快照；此时不创建 ZIP 或下载 PDF。
+1. `Service.start()` 按查验范围冻结论文副本。“仅导入论文”使用导入清单，“使用筛选结果”使用已保存的预筛选条件和本次阈值。
+2. `inspect` 任务补充引用关系及可用元数据，筛选范围按需补查作者指标并复核入选条件。结果由 `Store` 保存为不可变快照，此时不创建 ZIP 或下载 PDF。
 3. `inspection_graph()` 只读取快照，`static_v2/graph.js` 展示后端提供的真实边。
 4. 关联 `export` 使用选定查验快照的固定名单，由 `ExportFiles.download()` 下载 PDF；服务端冻结本次 PDF 结果后，`ExportFiles.package()` 校验并打包。
 5. 最终快照已存在时继续任务直接进入打包；任务内 PDF 缺失或损坏会失败，不重新查询或修改快照。
