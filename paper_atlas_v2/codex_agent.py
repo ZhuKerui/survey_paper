@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -63,10 +64,18 @@ def instruction_metadata(filename, content):
 
 class CodexAgent:
     @staticmethod
-    def _permissions(directory):
-        path = json.dumps(str(directory), ensure_ascii=False)
+    def _permissions(directory, cli):
+        rules = {':minimal':'read', str(directory):'read'}
+        if sys.platform == 'linux':
+            # Bubblewrap masks everything under a denied /tmp, including allowed inputs.
+            # Its sandbox launcher also needs the native Codex executable inside the mount namespace.
+            rules[str(Path(cli).resolve())] = 'read'
+        else:
+            rules[':slash_tmp'] = 'deny'
+        filesystem = ','.join(json.dumps(path, ensure_ascii=False) + '="' + access + '"'
+                              for path, access in rules.items())
         return ['-c', 'default_permissions="paper-extraction"',
-                '-c', 'permissions.paper-extraction.filesystem={":minimal"="read",":slash_tmp"="deny",'+path+'="read"}',
+                '-c', 'permissions.paper-extraction.filesystem={' + filesystem + '}',
                 '-c', 'permissions.paper-extraction.network.enabled=false']
 
     @staticmethod
@@ -199,11 +208,11 @@ class CodexAgent:
                 '{"status":"failed","error":"brief reason"}. Do not put an error report in extraction.'
             )
             command = [
-                cli, *CHATGPT_AUTH, '-a', 'never', 'exec', '--ignore-user-config', '--ephemeral',
+                cli, *CHATGPT_AUTH, 'exec', '--ignore-user-config', '--ephemeral',
                 '--skip-git-repo-check', '--disable', 'plugins', '--disable', 'image_generation',
                 '--disable', 'apps', '--disable', 'browser_use', '--disable', 'multi_agent_v2',
-                '-c', 'web_search="disabled"', '-c', 'allow_login_shell=false',
-                *self._permissions(source),
+                '-c', 'approval_policy="never"', '-c', 'web_search="disabled"', '-c', 'allow_login_shell=false',
+                *self._permissions(source, cli),
                 '-m', params['model'], '-c', 'model_reasoning_effort="' + params['effort'] + '"',
                 '--output-last-message', str(output), '-',
             ]
@@ -215,6 +224,10 @@ class CodexAgent:
                     # CLI output may include credentials, document content or local paths.
                     log.seek(max(0, log.tell() - 65536))
                     diagnostic = log.read().lower()
+                    if b'failed to load agents.md instructions' in diagnostic and b'permission denied' in diagnostic:
+                        raise ValueError('Codex 无法读取抽取工作目录，沙箱会话未启动。')
+                    if b'bwrap: execvp' in diagnostic and b'no such file or directory' in diagnostic:
+                        raise ValueError('Codex 沙箱无法启动。请检查 PAPER_ATLAS_CODEX 是否指向 Codex 原生可执行文件。')
                     if any(term in diagnostic for term in (b'usage limit', b'rate limit', b'429 too many')):
                         raise ValueError('Codex 已达到额度或请求频率限制。')
                     if any(term in diagnostic for term in (b'unauthorized', b'not logged in', b'token refresh')):

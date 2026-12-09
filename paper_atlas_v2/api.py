@@ -191,7 +191,7 @@ class APIClient:
     def _validate_record(paper):
         Paper.validate_api_record(paper)
 
-    def metadata(self, ids, context=None, on_record=None):
+    def metadata(self, ids, context=None, on_record=None, *, on_batch=None):
         """Fetch current metadata, deduplicating IDs within this call only."""
         result, identifiers = {}, list(dict.fromkeys(ids))
         for offset in range(0, len(identifiers), BATCH_SIZE):
@@ -199,10 +199,13 @@ class APIClient:
             if context:
                 context.status(f'批量补齐论文信息 {offset}/{len(identifiers)} 篇…')
             records = self.batch(batch, context=context)
-            for identifier, record in zip(batch, records):
-                result[identifier] = record
-                if on_record:
+            batch_records = dict(zip(batch, records))
+            result.update(batch_records)
+            if on_record:
+                for identifier, record in batch_records.items():
                     on_record(identifier, record)
+            if on_batch:
+                on_batch(batch_records)
         return result
 
     def author_metrics(self, ids, context=None, on_record=None):

@@ -4,7 +4,7 @@
 
 ## 运行环境
 
-后端需要 Python 3.10+，仅使用标准库，依赖声明在 `pyproject.toml`。优先使用已有 `uv` 或 `.venv`，保持 `.python-version` 的项目内路径可迁移。前端是原生 HTML/CSS/JavaScript，无构建步骤；Node.js 用于前端测试，浏览器验收另需 Playwright 和 Chromium/Chrome。
+后端需要 Python 3.10+，仅使用标准库，依赖声明在 `pyproject.toml`。优先使用已有 `uv` 或 `.venv`。`.python-version` 使用与 `pyproject.toml` 一致的 `>=3.10` 版本约束，便于 `uv` 在不同平台选择解释器。前端是原生 HTML/CSS/JavaScript，无构建步骤；Node.js 用于前端测试，浏览器验收另需 Playwright 和 Chromium/Chrome。
 
 启动命令、端口和环境变量统一见[启动与配置](getting-started.md#启动与配置)。密钥只展示配置状态，不输出到界面或日志。`.uv-cache` 是 Python 工具缓存，与 Semantic Scholar 数据缓存无关。
 

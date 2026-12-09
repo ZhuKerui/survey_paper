@@ -8,6 +8,7 @@ const state = {workspace:null, tasks:[], active:null, starting:false, version:0,
   extractInspectionId:'', codexStatus:null, checkingCodex:false};
 const statusNames = {running:'正在进行', cancelling:'正在取消', completed:'已完成', partial:'需要确认或存在失败', failed:'失败', cancelled:'已取消', interrupted:'已中断'};
 const kindNames = {import:'导入论文', refresh:'更新论文数据', discover:'搜索引用', filter:'AI 筛选', inspect:'补全引用图', export:'导出 ZIP', extract:'文献抽取'};
+const importPhaseNames = {metadata:'补齐论文信息', authors:'查询作者被引量'};
 const modules = ['import','expand','export','extract'];
 const expansionModules = ['discover','prefilter','filter'];
 const taskModule = kind => ({refresh:'import', inspect:'export'})[kind] || kind;
@@ -311,9 +312,18 @@ function duration(value) {
 }
 function meterText(task, now = Date.now()/1000) {
   const p = task.progress, elapsed = Math.max(0, (p.finished || now)-p.started), done = p.done || 0, total = Math.max(done,p.total || 0);
-  const running = ['running','cancelling'].includes(task.status), progress = total ? Math.min(running ? 99.9 : 100, 100 * done/total) : task.status==='completed' ? 100 : 0;
-  const eta = !running ? statusNames[task.status] : task.status === 'cancelling' ? '等待已发出的请求结束…' : p.retryUntil > now ?
-    `限流等待 ${duration(p.retryUntil-now)}，随后重估` : done > 0 && total > done ? `预计剩余 ${duration(elapsed/done*(total-done))}` : done && done >= total ? '正在收尾…' : '预计剩余：正在估算…';
+  const running = ['running','cancelling'].includes(task.status);
+  const cooldown = p.retryUntil > now ? `限流等待 ${duration(p.retryUntil-now)}` : '';
+  if (task.kind === 'import' && Number.isInteger(p.saved)) {
+    const progress = total ? 100 * p.saved/total : 0;
+    const text = [`已保存 ${p.saved}/${total} 篇`, `${Number(progress.toFixed(1))}%`, `已用 ${duration(elapsed)}`];
+    if (task.status === 'cancelling') text.push('等待已发出的请求结束…');
+    else if (running && cooldown) text.push(cooldown);
+    return {text:text.join(' · '), value:progress, max:100};
+  }
+  const progress = total ? Math.min(running ? 99.9 : 100, 100 * done/total) : task.status==='completed' ? 100 : 0;
+  const eta = !running ? statusNames[task.status] : task.status === 'cancelling' ? '等待已发出的请求结束…' : cooldown ?
+    `${cooldown}，随后重估` : done > 0 && total > done ? `预计剩余 ${duration(elapsed/done*(total-done))}` : done && done >= total ? '正在收尾…' : '预计剩余：正在估算…';
   return {text:`${done}/${total} ${p.unit || '篇'} · ${Number(progress.toFixed(1))}% · 已用 ${duration(elapsed)} · ${eta}`, value:progress, max:100};
 }
 function graphReport(task) {
@@ -437,19 +447,21 @@ function renderTasks() {
     if (!task) continue;
     box.className = 'task' + (task.status === 'failed' ? ' error' : '');
     const running = ['running','cancelling'].includes(task.status);
+    const phase = kind === 'import' && task.status === 'running' && importPhaseNames[task.progress.phase];
+    const progressLabel = kind === 'import' && Number.isInteger(task.progress.saved) ? '论文保存进度' : `${kindNames[kind]}进度`;
     const warnings = (task.warnings || []).filter(w=>w.kind!=='graphExcluded');
-    box.innerHTML = `<div class="task-title"><strong>${esc(statusNames[task.status] || task.status)}</strong><small>${esc(kindNames[kind])}</small></div><div class="task-message">${esc(task.message || task.error)}</div><progress id="${kind}-bar" max="100" value="0" aria-label="${kindNames[kind]}进度"></progress><div id="${kind}-meter" class="meter-stats"></div>${task.error ? `<div class="warning">${esc(task.error)}</div>` : ''}<div class="task-actions">${running ? `<button class="secondary" data-cancel-task="${esc(task.id)}" ${task.status==='cancelling'?'disabled':''}>取消任务</button>` : ['failed','cancelled','interrupted','partial'].includes(task.status) ? `<button class="secondary" data-resume-task="${esc(task.id)}" ${busy()?'disabled':''}>继续 / 重试未完成部分</button>` : ''}</div>${['inspect','export'].includes(kind)?authorReport(task)+graphReport(task):''}${warnings.length ? `<details><summary>数据缺失说明（${warnings.length} 条）</summary><ul>${warnings.slice(0,100).map(w => `<li>${esc(w.paperId)} · ${esc(w.message)}</li>`).join('')}</ul>${warnings.length>100?'<small>这里只展示前 100 条，完整记录保存在本地任务中。</small>':''}</details>`:''}`;
+    box.innerHTML = `<div class="task-title"><strong>${esc(phase || statusNames[task.status] || task.status)}</strong><small>${esc(kindNames[kind])}</small></div><div class="task-message">${esc(task.message || task.error)}</div><progress id="${kind}-bar" max="100" value="0" aria-label="${progressLabel}"></progress><div id="${kind}-meter" class="meter-stats"></div>${task.error ? `<div class="warning">${esc(task.error)}</div>` : ''}<div class="task-actions">${running ? `<button class="secondary" data-cancel-task="${esc(task.id)}" ${task.status==='cancelling'?'disabled':''}>取消任务</button>` : ['failed','cancelled','interrupted','partial'].includes(task.status) ? `<button class="secondary" data-resume-task="${esc(task.id)}" ${busy()?'disabled':''}>继续 / 重试未完成部分</button>` : ''}</div>${['inspect','export'].includes(kind)?authorReport(task)+graphReport(task):''}${warnings.length ? `<details><summary>数据缺失说明（${warnings.length} 条）</summary><ul>${warnings.slice(0,100).map(w => `<li>${esc(w.paperId)} · ${esc(w.message)}</li>`).join('')}</ul>${warnings.length>100?'<small>这里只展示前 100 条，完整记录保存在本地任务中。</small>':''}</details>`:''}`;
   }
   $('export-empty').hidden = !!taskFor('export')||!!taskFor('inspect');
   paintMeters();
 }
 function paintMeters() {
   for (const kind of Object.keys(kindNames)) {
-    const task = taskFor(kind);
-    if (!task) continue;
+    const task = taskFor(kind), bar = $(kind+'-bar'), stats = $(kind+'-meter');
+    if (!task || !bar || !stats) continue;
     const meter = meterText(task);
-    $(kind+'-bar').value = meter.value;
-    $(kind+'-meter').textContent = meter.text;
+    bar.value = meter.value;
+    stats.textContent = meter.text;
   }
 }
 function tick() { paintMeters(); setTimeout(tick,1000); }
@@ -661,16 +673,17 @@ async function openWorkspace(id) {
     if(version===state.version){state.workspaceRequest=false;render();}
   }
 }
-async function monitor(id, version=state.version, previousDone=-1) {
+async function monitor(id, version=state.version, previousProgress={}) {
   if (version !== state.version) return;
   try {
     const task = await api('/api/tasks/'+encodeURIComponent(id));
     if (version !== state.version || task.id !== id || task.workspaceId !== state.workspace?.id) return;
     replaceTask(task); renderTasks();
     const running=['running','cancelling'].includes(task.status);
-    if (task.progress.done !== previousDone || !running) await refreshWorkspace(version);
+    const {done, saved} = task.progress;
+    if (done !== previousProgress.done || saved !== previousProgress.saved || !running) await refreshWorkspace(version);
     if (version !== state.version) return;
-    if (running) state.pollTimer=setTimeout(()=>monitor(id,version,task.progress.done),1200);
+    if (running) state.pollTimer=setTimeout(()=>monitor(id,version,task.progress),1200);
     else {
       render(); await loadWorkspaces(version);
       if (version !== state.version) return;
@@ -685,7 +698,7 @@ async function monitor(id, version=state.version, previousDone=-1) {
   } catch(error) {
     if(version!==state.version) return;
     notice('读取进度失败：'+error.message+'；稍后重试。');
-    state.pollTimer=setTimeout(()=>monitor(id,version,previousDone),3000);
+    state.pollTimer=setTimeout(()=>monitor(id,version,previousProgress),3000);
   }
 }
 async function runAction(kind, body={}) {

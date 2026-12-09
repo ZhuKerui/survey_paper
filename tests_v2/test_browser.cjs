@@ -206,6 +206,7 @@ const A='a'.repeat(40),B='b'.repeat(40),C='c'.repeat(40),D='d'.repeat(40),E='e'.
     const csv='简称,论文标题,paperId\r\n原始 A,Paper A,'+A+'\r\n原始 B,Paper B,'+B+'\r\n';
     await page.locator('#csv-file').setInputFiles({name:'papers.csv',mimeType:'text/csv',buffer:Buffer.from('\ufeff'+csv)});
     await page.locator('#import-csv').click();await waitTask('import');
+    assert.match(await page.locator('#import-meter').innerText(),/已保存 2\/2 篇 · 100%/);
     assert.equal(await page.locator('#imported-count').innerText(),'2');
     assert.equal(await page.locator('#discovered-count').innerText(),'0');
     assert.equal(await page.locator('#scored-count').innerText(),'0');

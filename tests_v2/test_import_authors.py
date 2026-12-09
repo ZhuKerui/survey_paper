@@ -81,6 +81,43 @@ class ImportAuthorTests(unittest.TestCase):
         self.assertEqual(paper.citation_count, 0)
         self.assertEqual(paper.date, '2026-01-02')
 
+    def test_csv_progress_counts_saved_batches_and_resumes_before_author_lookup(self):
+        ids = [f'{index:040x}' for index in range(51)]
+        lines = ['title,paperId']
+        for index, pid in enumerate(ids):
+            title = f'Batch paper {index}'
+            self.h.http.records[pid] = record(pid, title)
+            self.authors(pid, 'shared')
+            lines.append(f'{title},{pid}')
+        lines.extend((lines[1], f'Missing,{"9" * 40}'))
+        observed = []
+
+        def observe(call):
+            task_id = self.h.service.active[self.h.id]['task']['id']
+            progress = self.h.store.get_task(task_id, include_results=False)['progress']
+            saved = sum(row['status'] in ('enriching', 'resolved') for row in self.h.get()['imports'])
+            observed.append((call['path'], progress['phase'], progress['saved'], progress['done'], saved))
+            if len(observed) == 2:
+                raise error(503)
+
+        self.h.http.hook = observe
+        task = self.h.run('import', {'csv':'\n'.join(lines)})
+        self.assertEqual(task['status'], 'failed', task['error'])
+        self.assertEqual(task['progress']['saved'], 51)
+        self.h.http.calls.clear()
+        self.restart()
+        resumed = self.h.service.resume(task['id'], background=False)
+        self.assertEqual(resumed['status'], 'partial', resumed['error'])
+        self.assertEqual(self.h.http.calls[0]['payload']['ids'], [ids[-1], '9' * 40])
+        self.assertEqual(observed, [
+            ('/paper/batch', 'metadata', 0, 0, 0),
+            ('/paper/batch', 'metadata', 51, 0, 51),
+            ('/paper/batch', 'metadata', 51, 0, 51),
+            ('/paper/search', 'metadata', 52, 0, 52),
+            ('/author/batch', 'authors', 52, 1, 52),
+        ])
+        self.assertEqual((resumed['progress']['saved'], resumed['progress']['total']), (52, 53))
+
     def test_id_import_collects_current_authors(self):
         self.authors(A, 'first', 'last')
         task = self.h.import_ids(A)
@@ -180,6 +217,7 @@ class ImportAuthorTests(unittest.TestCase):
         self.h.http.hook = cancel_second_batch
         task = self.h.import_ids(*ids)
         self.assertEqual(task['status'], 'cancelled')
+        self.assertEqual((task['progress']['saved'], task['progress']['done']), (53, 49))
         self.assertEqual([len(call['payload']['ids']) for call in self.author_calls()], [50, 4])
         self.assertEqual(sum(row['status'] == 'resolved' for row in self.h.get()['imports']), 49)
         self.restart()
@@ -187,6 +225,7 @@ class ImportAuthorTests(unittest.TestCase):
         self.h.http.calls.clear()
         resumed = self.h.service.resume(task['id'], background=False)
         self.assertEqual(resumed['status'], 'completed', resumed['error'])
+        self.assertEqual((resumed['progress']['saved'], resumed['progress']['total']), (53, 53))
         self.assertFalse(any(call['path'] == '/paper/batch' for call in self.h.http.calls))
         self.assertTrue(all('last-0' not in call['payload']['ids'] for call in self.author_calls()))
         self.assertTrue(all(row['status'] == 'resolved' for row in self.h.get()['imports']))

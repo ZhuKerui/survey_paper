@@ -4,6 +4,26 @@
 
 使用说明见[文档目录](docs/README.md)，现行验证命令与数据隔离方式见[开发与测试](docs/development.md)。
 
+## 2026-12-08 · Linux 系统文献回顾的 Codex 沙箱
+
+- `PYTHONPATH="$PWD" .venv/bin/python -u /tmp/paper-atlas-codex-linux.ZtTMzx/extract-probe.py` 通过。使用真实 Codex CLI 0.174.0、Poppler 和临时 PDF，模型请求由本地模拟服务处理。原权限配置在 `/tmp` 中因目录权限无法创建会话。修复后读到了论文和说明 PDF 的正文与页面，目录外同级文件、写入与联网均受限，并成功读取抽取 JSON。日志位于 `/tmp/paper-atlas-codex-linux.ZtTMzx/extract-probe.log`，复现记录位于同目录的 `call.log` 和 `cli2.log`。
+- `uv run --cache-dir .uv-cache python -m unittest tests_v2.test_extraction tests_v2.test_http -v` 的 42 项通过，`uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v` 的 298 项通过，`git diff --check` 通过。测试使用 `Harness`、模拟 API、临时数据库与导出目录。日志位于 `/tmp/paper-atlas-codex-linux.ZtTMzx/targeted.log` 和 `/tmp/paper-atlas-codex-linux.ZtTMzx/python.log`。
+- `PYTHONPATH="$PWD" .venv/bin/python -u /tmp/paper-atlas-codex-linux.ZtTMzx/check-task.py` 通过。以 SQLite URI `mode=ro` 核对已取消的报告任务，34 篇记录为抽取失败，448 份任务 PDF 的大小与 SHA-256 均匹配。日志位于 `/tmp/paper-atlas-codex-linux.ZtTMzx/readonly.log`。真实任务仅作只读核对。
+
+## 2026-12-08 · 批量导入进度
+
+- `uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v` 的 297 项通过。新增覆盖批次保存后的计数、批次失败后从已保存进度继续、重复导入行、未匹配行和作者查询阶段。日志位于 `/tmp/paper-atlas-import-progress.t23xPU/python.log`。
+- `node tests_v2/test_frontend.cjs`、`node tests_v2/test_theme.cjs`、`node tests_v2/test_graph.cjs`、`node --check static_v2/app.js`、`node --check static_v2/graph.js`、`node --check tests_v2/test_browser.cjs` 均通过。日志位于 `/tmp/paper-atlas-import-progress.t23xPU/frontend.log`。
+- 用 `.venv/bin/python -` 和 `Harness` 只读加载 `papers_meta_new.csv`，模拟 448 条元数据和首末作者查询，确认每批 50 条推进，进入作者阶段时已保存 448/448 条。阶段和计数日志位于 `/tmp/paper-atlas-import-progress.t23xPU/csv.log`。
+- `node /tmp/paper-atlas-import-progress.t23xPU/browser-progress.cjs` 通过。使用模拟延时观察到补齐论文信息时保存 50/53 篇，查询作者被引量时保存 53/53 篇，随后正常完成。390px 深浅主题均无页面横向溢出或脚本错误。截图及 `browser-progress.log` 位于同一临时目录。
+- `node tests_v2/test_browser.cjs --spawn /tmp/paper-atlas-import-progress.t23xPU/browser-final /tmp/paper-atlas-import-progress.t23xPU/browser-tools/package` 通过。首次运行发现任务卡片尚未渲染时的进度刷新错误，修复后重跑无脚本错误。截图、16 份模拟 ZIP、抽取 JSON 和 `browser-final.log` 位于该临时目录。最终 `git diff --check` 通过。
+- 验收使用 `Harness`、`FakeHTTP` 和 `preview_server.py` 的模拟 API、临时数据库及导出目录。CSV 仅用于读取，验收未访问真实 API 或运行中的工作台。
+
+## 2026-12-08 · uv 解释器配置
+
+- 在 Linux x86_64 上执行 `uv sync`，成功使用已有的 CPython 3.12.13 创建 `.venv`。`uv sync --locked`、`uv run --cache-dir .uv-cache python app_v2.py --help` 和 `git diff --check` 均通过。首次同步日志位于 `/tmp/paper-atlas-uv-sync.keruiz2.log`。
+- `uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v` 的 296 项通过。测试使用 `Harness`、模拟 API、临时数据库及导出目录。日志位于 `/tmp/paper-atlas-uv-python.keruiz2.log`。
+
 ## 2026-12-08 · 独立的扩充论文范围页面
 
 - `node tests_v2/test_frontend.cjs`、`node tests_v2/test_theme.cjs`、`node tests_v2/test_graph.cjs`、`node --check static_v2/app.js`、`node --check static_v2/graph.js`、`node --check tests_v2/test_browser.cjs` 和 `git diff --check` 通过，日志位于 `/tmp/paper-atlas-expansion-page-js.log`。

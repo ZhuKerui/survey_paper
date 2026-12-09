@@ -347,6 +347,28 @@ const run=code=>vm.runInContext(code,context);
   assert.match(run('meterText(testTask,200).text'),/已用 50秒.*已取消/);
   assert.doesNotMatch(run('meterText(testTask,200).text'),/100%/);
 
+  run(`
+    const tasksBeforeImportProgress=state.tasks;
+    const importProgress={id:'csv',workspaceId:state.workspace.id,kind:'import',status:'running',
+      message:'HTTP 429，等待后重试',progress:{started:100,done:0,total:448,saved:150,phase:'metadata',retryUntil:210}};
+    state.tasks=[importProgress];
+    renderTasks();
+  `);
+  assert.match(node('import-task').innerHTML,/<strong>补齐论文信息<\/strong>.*HTTP 429/);
+  assert.match(run('meterText(importProgress,200).text'),/已保存 150\/448 篇 · 33.5%.*限流等待 10秒/);
+  run(`
+    Object.assign(importProgress.progress,{saved:448,phase:'authors',retryUntil:0});
+    renderTasks();
+  `);
+  assert.match(node('import-task').innerHTML,/<strong>查询作者被引量<\/strong>/);
+  assert.equal(node('import-bar').value,100);
+  assert.match(node('import-meter').textContent,/已保存 448\/448 篇/);
+  const lookup = context.document.getElementById;
+  context.document.getElementById = id => ['import-bar','import-meter'].includes(id) ? null : lookup(id);
+  try { assert.doesNotThrow(() => run('paintMeters()')); }
+  finally { context.document.getElementById = lookup; }
+  run('state.tasks=tasksBeforeImportProgress');
+
   context.testTask={status:'completed',progress:{started:100,done:0,total:0}};
   assert.equal(run('meterText(testTask,200).value'),100,'Empty discovery still completes');
   assert.equal(run('typeof metadataReport'),'undefined','Removed supplemental report must not remain');

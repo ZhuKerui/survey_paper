@@ -34,14 +34,15 @@ class TaskContext:
                 self.check()
         self.check()
 
-    def status(self, text, **changes):
+    def status(self, text=None, **changes):
         with self.service.lock:
-            self.task['message'] = text
+            if text is not None:
+                self.task['message'] = text
             self.task['progress'].update(changes, updated=time.time())
             self.service.store.save_task(self.task)
 
     def plan(self, total, unit='篇'):
-        self.status(self.task.get('message', ''), total=total, unit=unit)
+        self.status(total=total, unit=unit)
 
     def step(self, count=1):
         with self.service.lock:
@@ -439,57 +440,66 @@ class Service:
     def _run_import(self, ctx):
         workspace_id = ctx.task['workspaceId']
         workspace = self.store.get_workspace(workspace_id, include_papers=False)
-        rows = [r for r in workspace['imports'] if r['id'] in ctx.task['params']['rowIds'] and r['status'] not in ('resolved', 'ignored')]
-        ctx.plan(len(rows))
-        rows = [r for r in rows if r['status'] != 'enriching']
-        identifiers, supplied_records = {}, {}
+        row_ids = set(ctx.task['params']['rowIds'])
+        task_rows = [r for r in workspace['imports'] if r['id'] in row_ids]
+        saved = {r['id'] for r in task_rows if r['status'] in ('enriching', 'resolved')}
+        done = sum(r['status'] in ('resolved', 'ignored') for r in task_rows)
+        rows = [r for r in task_rows if r['id'] not in saved and r['status'] != 'ignored']
+        ctx.status(total=len(task_rows), done=done, saved=len(saved), phase='metadata' if rows else 'authors')
+        by_identifier, supplied_records = {}, {}
         for row in rows:
             supplied = row['input']
             identifier = supplied.get('paperId') or identifier_from_url(supplied.get('url'))
             if identifier:
-                identifiers[row['id']] = identifier
+                by_identifier.setdefault(identifier, []).append(row)
             if re.fullmatch(r'[a-fA-F0-9]{40}', supplied.get('paperId', '')) and all(
                     supplied.get(key) is not None and supplied.get(key) != ''
                     for key in ('abstract', 'citationCount', 'date')):
                 supplied_records[row['id']] = supplied
-        completed = set()
         def commit(row, record):
             ctx.check()
             if row['id'] in supplied_records:
                 record = {**record, 'title':row['input']['title']}
             paper = self._commit_import(workspace_id, row, record)
+            saved.add(row['id'])
             if paper.metadata_missing:
                 ctx.warning(paper.paper_id, '数据源未提供部分字段：' + '、'.join(paper.metadata_missing))
-            completed.add(row['id'])
-        def collected(identifier, record):
-            for row in rows:
-                if identifiers.get(row['id']) == identifier:
-                    metadata = record or supplied_records.get(row['id'])
-                    if metadata:
-                        commit(row, metadata)
-        # Persist metadata batches so author lookup can resume without refetching them.
-        fetched = self.client.metadata(list(identifiers.values()), ctx, collected) if identifiers else {}
+
+        def save_batch(records):
+            before = len(saved)
+            try:
+                for identifier, record in records.items():
+                    for row in by_identifier[identifier]:
+                        metadata = record or supplied_records.get(row['id'])
+                        if metadata:
+                            commit(row, metadata)
+            finally:
+                if len(saved) != before:
+                    ctx.status(saved=len(saved))
+
+        if by_identifier:
+            self.client.metadata(list(by_identifier), ctx, on_batch=save_batch)
         for row in rows:
-            if row['id'] in completed:
+            if row['id'] in saved:
                 continue
             ctx.check()
             ctx.status('正在导入 · ' + row['input']['title'])
-            record = fetched.get(identifiers.get(row['id']))
-            if not record:
-                candidates = self.client.search_title(row['input']['title'], ctx)
-                exact = [p for p in candidates if title_key(p.get('title') or '') == title_key(row['input']['title'])]
-                if len(exact) == 1:
-                    record = exact[0]
-                else:
-                    normalized = [Paper.from_sources(p) for p in candidates]
-                    self._import_row(workspace_id, row['id'], status='review' if candidates else 'not_found', candidates=normalized,
-                                     error='请选择正确的论文匹配。' if candidates else '未找到论文，可补充 paperId 后重试。')
-                    ctx.step()
-                    continue
-            commit(row, record)
+            candidates = self.client.search_title(row['input']['title'], ctx)
+            exact = [p for p in candidates if title_key(p.get('title') or '') == title_key(row['input']['title'])]
+            if len(exact) == 1:
+                commit(row, exact[0])
+                ctx.status(saved=len(saved))
+            else:
+                normalized = [Paper.from_sources(p) for p in candidates]
+                self._import_row(workspace_id, row['id'], status='review' if candidates else 'not_found', candidates=normalized,
+                                 error='请选择正确的论文匹配。' if candidates else '未找到论文，可补充 paperId 后重试。')
+                ctx.step()
         staged = [r for r in self.store.get_workspace(workspace_id, False)['imports']
-                  if r['id'] in ctx.task['params']['rowIds'] and r['status'] == 'enriching']
-        self._complete_import_enrichment(workspace_id, staged, ctx)
+                  if r['id'] in row_ids and r['status'] == 'enriching']
+        if staged:
+            ctx.check()
+            ctx.status('正在查询首末作者累计被引量…', phase='authors')
+            self._complete_import_enrichment(workspace_id, staged, ctx)
         unresolved = [r for r in self.store.get_workspace(workspace_id, False)['imports'] if r['status'] not in ('resolved', 'ignored')]
         ctx.status('导入完成。' if not unresolved else f'导入结束，{len(unresolved)} 行需要确认。')
         return 'partial' if unresolved else 'completed'

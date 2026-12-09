@@ -2,6 +2,7 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+import sys
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -251,9 +252,17 @@ class CodexOutputTests(unittest.TestCase):
                 self.assertEqual((cwd/'instructions'/'instructions.txt').read_text(), 'Text from figure instructions')
                 self.assertEqual((cwd/'instructions'/'page-1.png').read_bytes(), b'figure')
                 self.assertIn('instructions/page-*.png', input_file.read().decode())
-                path = json.dumps(str(cwd), ensure_ascii=False)
-                self.assertIn('permissions.paper-extraction.filesystem={":minimal"="read",":slash_tmp"="deny",'
-                              + path + '="read"}', command)
+                prefix = 'permissions.paper-extraction.filesystem='
+                rules = next(arg.removeprefix(prefix) for arg in command if arg.startswith(prefix))
+                expected = [':minimal', str(cwd)]
+                if sys.platform == 'linux':
+                    expected.append(str(Path(command[0]).resolve()))
+                expected_rules = [json.dumps(path, ensure_ascii=False) + '="read"' for path in expected]
+                if sys.platform != 'linux':
+                    expected_rules.append('":slash_tmp"="deny"')
+                self.assertEqual(rules, '{' + ','.join(expected_rules) + '}')
+                self.assertIn('permissions.paper-extraction.network.enabled=false', command)
+                self.assertIn('approval_policy="never"', command)
                 Path(command[command.index('--output-last-message')+1]).write_text(
                     '{"status":"extracted","extraction":{"verified":true}}')
             return 0
@@ -268,6 +277,21 @@ class CodexOutputTests(unittest.TestCase):
                 self.assertEqual(agent.extract(Path('paper.pdf'), paper, params, context,
                                                instruction_directory=instructions), {'verified':True})
         self.assertFalse(instructions.exists())
+
+    def test_session_permission_error_reports_a_safe_reason(self):
+        agent = CodexAgent()
+        paper = Paper(paper_id=A, title='Study')
+        params = {'model':'gpt-6.1-terra', 'effort':'high', 'instructions':'抽取说明'}
+
+        def cli(command, ctx, cwd, timeout, message, log=None, input_file=None):
+            log.write(b'failed to load AGENTS.md instructions: Permission denied (os error 13) at /private/path')
+            return 1
+
+        with (patch.object(agent, '_cli', return_value='codex'), patch.object(agent, '_render_pdf'),
+              patch.object(agent, '_run', side_effect=cli)):
+            with self.assertRaises(ValueError) as raised:
+                agent.extract(Path('fake.pdf'), paper, params, None)
+        self.assertEqual(str(raised.exception), 'Codex 无法读取抽取工作目录，沙箱会话未启动。')
 
     def test_only_strict_json_final_messages_are_accepted(self):
         paper = Paper(paper_id=A, title='Study')
