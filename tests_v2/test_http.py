@@ -108,14 +108,14 @@ class HTTPTests(unittest.TestCase):
         for pid in (A, B):
             self.assertEqual(workspace['papers'][pid]['openAccessPdf']['url'], self.http.records[pid]['openAccessPdf']['url'])
         route = f'/api/workspaces/{self.id}/prefilter'
-        status, workspace = self.request(route, {'groups':[{'requirePdf':True}]})
+        status, workspace = self.request(route, {'screeningScope':'expanded','groups':[{'requirePdf':True}]})
         self.assertEqual(status, 200)
         self.assertTrue(workspace['prefilter']['groups'][0]['requirePdf'])
         self.assertEqual(self.request(route, {'groups':[{'requirePdf':'true'}]})[0], 400)
         self.assertEqual(self.request('/api/workspaces/'+self.id)[1]['prefilter'], workspace['prefilter'])
-        task = self.task('filter', {'query':'Test query', 'model':'gpt-6-luna'})
+        task = self.task('filter', {'researchQuestion':{'title':'Test label','summary':'Test query'}, 'model':'gpt-6-luna'})
         self.assertEqual(task['status'], 'completed', task['error'])
-        self.assertEqual(task['params']['paperIds'], [B])
+        self.assertCountEqual(task['params']['paperIds'], [A,B])
         exported = self.task('export')
         self.assertEqual(exported['status'], 'completed', exported['error'])
         frozen = self.request('/api/exports/'+exported['id']+'/snapshot')[1]
@@ -148,8 +148,8 @@ class HTTPTests(unittest.TestCase):
             after = connection.execute('SELECT value FROM papers WHERE workspace_id=? AND paper_id=?', (self.id, B)).fetchone()[0]
         self.assertEqual(after, before)
         self.assertNotIn('pdfCandidates', json.loads(after))
-        self.assertEqual(self.request(f'/api/workspaces/{self.id}/prefilter', {'groups':[{'requirePdf':True}]})[0], 200)
-        filtered = self.task('filter', {'query':'Test query', 'model':'gpt-6-luna'})
+        self.assertEqual(self.request(f'/api/workspaces/{self.id}/prefilter', {'screeningScope':'expanded','groups':[{'requirePdf':True}]})[0], 200)
+        filtered = self.task('filter', {'researchQuestion':{'title':'Test label','summary':'Test query'}, 'model':'gpt-6-luna'})
         self.assertEqual(filtered['status'], 'completed', filtered['error'])
         self.assertEqual(set(filtered['params']['paperIds']), {B, C})
         exported = self.task('export')
@@ -168,11 +168,11 @@ class HTTPTests(unittest.TestCase):
         self.http.records[B]['citationCount']=10
         self.http.records[C]['citationCount']=1
         self.imported();self.task('discover')
-        status,workspace=self.request(f'/api/workspaces/{self.id}/prefilter',{'minCitations':5,'requireAbstract':True})
+        status,workspace=self.request(f'/api/workspaces/{self.id}/prefilter',{'screeningScope':'expanded','minCitations':5,'requireAbstract':True})
         self.assertEqual(status,200)
         self.assertEqual(workspace['prefilter']['minCitations'],5)
         self.assertEqual(self.request('/api/workspaces/'+self.id)[1]['prefilter'],workspace['prefilter'])
-        task=self.task('filter',{'query':'Test query','model':'gpt-6-luna','paperIds':[A,C],'prefilter':{}})
+        task=self.task('filter',{'researchQuestion':{'title':'Test label','summary':'Test query'},'model':'gpt-6-luna','paperIds':[A,C],'prefilter':{}})
         self.assertEqual(task['status'],'completed',task['error'])
         self.assertEqual(task['params']['paperIds'],[B])
         self.assertEqual(len(self.http.judgments),1)
@@ -183,15 +183,15 @@ class HTTPTests(unittest.TestCase):
         self.http.records[B].update(citationCount=10,publicationDate='2024-06-01')
         self.http.records[C].update(citationCount=1,publicationDate='2025-06-01')
         self.imported();self.task('discover')
-        criteria={'groups':[{'minCitations':10},{'dateFrom':'2025-01-01','allowEmptyDate':False}]}
+        criteria={'screeningScope':'expanded','groups':[{'minCitations':10},{'dateFrom':'2025-01-01','allowEmptyDate':False}]}
         status,workspace=self.request(f'/api/workspaces/{self.id}/prefilter',criteria)
         self.assertEqual(status,200)
         saved=workspace['prefilter']
         self.assertEqual(len(saved['groups']),2)
         self.assertEqual(self.request('/api/workspaces/'+self.id)[1]['prefilter'],saved)
-        task=self.task('filter',{'query':'Test query','model':'gpt-6-luna'})
+        task=self.task('filter',{'researchQuestion':{'title':'Test label','summary':'Test query'},'model':'gpt-6-luna'})
         self.assertEqual(task['status'],'completed',task['error'])
-        self.assertEqual(task['params']['paperIds'],[B,C])
+        self.assertCountEqual(task['params']['paperIds'],[A,B,C])
         self.assertEqual(task['params']['prefilter'],saved)
         exported=self.task('export',{'relevanceThreshold':0})
         self.assertEqual(exported['status'],'completed',exported['error'])
@@ -208,10 +208,10 @@ class HTTPTests(unittest.TestCase):
         self.http.judgment_votes['Paper C']=[True]
         self.imported();self.task('discover')
         route=f'/api/workspaces/{self.id}/prefilter'
-        status,workspace=self.request(route,{'groups':[{'venues':[' ICLR ','NeurIPS','ICLR'],'minCitations':1}]})
+        status,workspace=self.request(route,{'screeningScope':'expanded','groups':[{'venues':[' ICLR ','NeurIPS','ICLR'],'minCitations':1}]})
         self.assertEqual(status,200)
         self.assertEqual(workspace['prefilter']['groups'][0]['venues'],['ICLR','NeurIPS'])
-        task=self.task('filter',{'query':'Venue test','model':'gpt-6-luna','paperIds':[A]})
+        task=self.task('filter',{'researchQuestion':{'title':'Test label','summary':'Venue test'},'model':'gpt-6-luna','paperIds':[A]})
         self.assertEqual(task['status'],'completed',task['error'])
         self.assertCountEqual(task['params']['paperIds'],[B,C])
         self.assertEqual(len(self.http.judgments),2)
@@ -345,14 +345,14 @@ class HTTPTests(unittest.TestCase):
         tasks = self.request('/api/tasks?workspaceId='+self.id)[1]
         self.assertEqual(next(t for t in tasks if t['id']==task['id'])['stats'],task['stats'])
 
-    def test_serves_v2_assets_and_hides_data_and_source_files(self):
+    def test_serves_v3_assets_and_hides_data_and_source_files(self):
         status,page=self.request('/',raw=True)
         self.assertEqual(status,200)
         self.assertEqual(self.request('/theme.js',raw=True)[0],200)
-        self.assertIn('Paper Atlas v2'.encode(),page)
+        self.assertIn('Paper Atlas v3'.encode(),page)
         self.assertNotIn(b'export-scope',page)
         self.assertNotIn(b'force-metadata',page)
-        self.assertIn('AI 对通过预筛选的论文记录实际 relevance 分数'.encode(),page)
+        self.assertIn('AI 对通过预筛选的论文评分'.encode(),page)
         self.assertEqual(self.request('/data/dashboard.sqlite3')[0],404)
         self.assertEqual(self.request('/data/dashboard_v2.sqlite3')[0],404)
         self.assertEqual(self.request('/app_v2.py')[0],404)
@@ -431,16 +431,20 @@ class HTTPTests(unittest.TestCase):
 
     def test_full_pipeline_scores_then_threshold_export_and_download(self):
         self.imported();self.assertEqual(self.task('discover')['status'],'completed')
-        filtered=self.task('filter',{'query':'Q','model':'gpt-6-luna','judgmentsPerPaper':3,'concurrency':2,'effort':'high'})
+        self.request(f'/api/workspaces/{self.id}/prefilter',{'screeningScope':'expanded'})
+        filtered=self.task('filter',{'researchQuestion':{'title':'Test label','summary':'Q'},'model':'gpt-6-luna','judgmentsPerPaper':3,'concurrency':2,'effort':'high'})
         self.assertEqual(filtered['status'],'completed')
         history=self.request('/api/history/'+filtered['id'])[1]
-        self.assertEqual(len(history['results']),2)
-        self.assertEqual(len(self.http.judgments),2)
+        self.assertEqual(len(history['results']),3)
+        self.assertEqual(len(self.http.judgments),3)
+        route = '/api/filter-scores/'+filtered['id']+'?workspaceId='
+        self.assertEqual(self.request(route+self.id)[1]['scores'], {A:1,B:1,C:0})
+        self.assertEqual(self.request(route+'another')[0], 400)
         self.assertTrue(all(p['n']==3 and p['reasoning_effort']=='high' for p in self.http.judgments))
         self.assertTrue(all(len(r['assessment']['candidates'])==3 for r in history['results']))
         self.assertTrue(all('relevant' not in r['assessment'] for r in history['results']))
         self.assertEqual(self.request(f'/api/workspaces/{self.id}/review',{'paperId':C,'accepted':True})[0],400)
-        exported=self.task('export',{'relevanceThreshold':.5})
+        exported=self.task('export',{'filterLevel':'ai','includeDiscovered':True,'filterTaskId':filtered['id'],'relevanceThreshold':.5})
         self.assertEqual(exported['params']['relevanceThreshold'],.5)
         self.assertEqual(self.request('/api/tasks/'+exported['id'])[1]['params']['relevanceThreshold'],.5)
         self.assertEqual(exported['stats']['papers'],2)
@@ -450,7 +454,7 @@ class HTTPTests(unittest.TestCase):
         self.http.records[B].update(publicationDate=None,abstract=None)
         self.task('import',{'papers':[{'title':'Paper A','paperId':A},{'title':'Paper B','paperId':B}]})
         self.request(f'/api/workspaces/{self.id}/prefilter',{'includeImported':True})
-        self.assertEqual(self.task('filter',{'query':'Test query','model':'gpt-6-luna'})['status'],'completed')
+        self.assertEqual(self.task('filter',{'researchQuestion':{'title':'Test label','summary':'Test query'},'model':'gpt-6-luna'})['status'],'completed')
         params={'minCitations':1,'dateFrom':'2025-09-12','dateTo':'2025-09-12',
                 'allowEmptyDate':True,'requireAbstract':False}
         first=self.task('export',params)
@@ -479,7 +483,7 @@ class HTTPTests(unittest.TestCase):
                              'first':{'authorId':'first','citationCount':999}}
         self.task('import',{'papers':[{'title':'Paper A','paperId':A},{'title':'Paper B','paperId':B}]})
         self.request(f'/api/workspaces/{self.id}/prefilter',{'includeImported':True})
-        self.assertEqual(self.task('filter',{'query':'Test query','model':'gpt-6-luna'})['status'],'completed')
+        self.assertEqual(self.task('filter',{'researchQuestion':{'title':'Test label','summary':'Test query'},'model':'gpt-6-luna'})['status'],'completed')
         task = self.task('export', {'minLastAuthorCitations':1000})
         self.assertEqual(task['status'], 'completed', task['error'])
         saved = self.request('/api/tasks/'+task['id'])[1]
@@ -503,7 +507,7 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.request('/api/exports/'+'0'*32)[0],400)
         self.assertEqual(self.request('/api/exports/../../app_v2.py')[0],404)
 
-    def test_imported_papers_cannot_be_rejected_or_forced_into_ai(self):
+    def test_imported_papers_without_a_label_cannot_be_forced_into_ai(self):
         self.imported()
         self.assertEqual(self.request(f'/api/workspaces/{self.id}/review',{'paperId':A,'accepted':False})[0],400)
         self.assertEqual(self.request(f'/api/workspaces/{self.id}/filter',{'query':'Q','model':'M','paperIds':[A]})[0],400)
@@ -519,7 +523,7 @@ class HTTPTests(unittest.TestCase):
         self.assertTrue(workspace['prefilter']['includeImported'])
         self.assertEqual(workspace['prefilter']['groups'][0]['minCitations'],1)
         self.assertEqual(self.task('export')['stats']['papers'],0,'Unscored imports cannot use the old default score of one')
-        filtered=self.task('filter',{'query':'Scope test','model':'gpt-6-luna','prefilter':{'includeImported':False}})
+        filtered=self.task('filter',{'researchQuestion':{'title':'Test label','summary':'Scope test'},'model':'gpt-6-luna','prefilter':{'includeImported':False}})
         self.assertEqual(filtered['status'],'completed',filtered['error'])
         self.assertEqual(filtered['params']['paperIds'],[A,B])
         self.assertEqual(len(self.http.judgments),2)
@@ -573,8 +577,8 @@ class HTTPTests(unittest.TestCase):
 
     def test_filter_input_and_settings_validation(self):
         self.imported();self.task('discover')
-        base={'query':'Q','model':'M'}
-        for key,value in [('concurrency',0),('judgmentsPerPaper',17),('concurrency',True),('effort','ultra'),('query','')]:
+        base={'researchQuestion':{'title':'Test label','summary':'Q'},'model':'M'}
+        for key,value in [('concurrency',0),('judgmentsPerPaper',17),('concurrency',True),('effort','ultra'),('researchQuestion',{'summary':'Q','title':' '})]:
             with self.subTest(key=key,value=value):
                 self.assertEqual(self.request(f'/api/workspaces/{self.id}/filter',{**base,key:value})[0],400)
         for value in (None,True,'0.5',-.1,1.1,float('nan'),float('inf')):
@@ -593,7 +597,7 @@ class HTTPTests(unittest.TestCase):
 
     def test_history_restore_and_delete_endpoints(self):
         self.imported();self.task('discover')
-        task=self.task('filter',{'query':'Q','model':'M'})
+        task=self.task('filter',{'researchQuestion':{'title':'Test label','summary':'Q'},'model':'M'})
         self.assertEqual(self.request('/api/tasks?workspaceId='+self.id+'&kind=filter')[1][0]['id'],task['id'])
         self.assertEqual(self.request('/api/tasks/'+task['id']+'/restore',{})[0],200)
         self.assertEqual(self.request('/api/tasks/'+task['id']+'/delete',{})[0],200)

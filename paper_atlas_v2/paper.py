@@ -200,19 +200,17 @@ class Paper(dict[str, Any]):
 
     @property
     def relevance(self) -> float | None:
-        if self.get('imported') and not (self.get('assessment') or {}).get('includeImported'):
-            return 1.0
         return self.ai_relevance
 
     @property
     def ai_relevance(self) -> float | None:
         """The actual AI score, including for papers originally imported by the user."""
         verdict = self.get('assessment') or {}
+        if type(verdict.get('relevance')) in (int, float):
+            return verdict['relevance']
         votes = verdict.get('votes')
         if votes and votes.get('valid', 0) > 0:
             return votes['relevant'] / votes['valid']
-        if type(verdict.get('relevance')) in (int, float):
-            return verdict['relevance']
         if type(verdict.get('relevant')) is bool and not verdict.get('error'):
             return float(verdict['relevant'])
         return None
@@ -268,8 +266,12 @@ class Paper(dict[str, Any]):
         return not self.export_exclusions(filters)
 
     def export_relevance(self, filters: Mapping[str, Any]) -> float | None:
-        if self.imported and 'includeImported' in filters:
-            return self.ai_relevance if filters['includeImported'] else 1.0
+        if 'filterLevel' in filters:
+            if filters['filterLevel'] == 'ai' and (self.assessment or {}).get('taskId') == filters['filterTaskId']:
+                return self.ai_relevance
+            return None
+        if self.imported:
+            return self.ai_relevance if filters.get('includeImported') else 1.0
         return self.relevance
 
     def matches_export_score(self, filters: Mapping[str, Any]) -> bool:
@@ -280,6 +282,18 @@ class Paper(dict[str, Any]):
 
     def export_exclusions(self, filters: Mapping[str, Any]) -> list[str]:
         """Stable reasons stored with an export's frozen decision record."""
+        if 'filterLevel' in filters:
+            if self.imported and filters['forceIncludeImported']:
+                return []
+            if not self.imported and (not filters['includeDiscovered'] or not self.sources):
+                return ['不在所选论文范围内']
+            if filters['filterLevel'] == 'none':
+                return []
+            if filters['filterLevel'] == 'ai':
+                return [] if self.matches_export_score(filters) else ['本次 AI 筛选未评分或 relevance 未严格超过阈值']
+            if not self.in_screening_scope(filters):
+                return ['不在预筛选范围内']
+            return self.prefilter_exclusions(filters)
         if self.imported and filters.get('includeImported') is False:
             return []
         reasons = []
@@ -290,8 +304,28 @@ class Paper(dict[str, Any]):
     def matches_prefilter(self, filters: Mapping[str, Any]) -> bool:
         return not self.prefilter_exclusions(filters)
 
+    def in_screening_scope(self, filters: Mapping[str, Any]) -> bool:
+        if 'includeImported' in filters:  # Existing discovery-only tasks
+            return filters['includeImported'] if self.imported else bool(self.sources)
+        return self.imported or (filters.get('screeningScope') == 'expanded' and bool(self.sources))
+
+    def prefilter_source_exclusions(self, filters: Mapping[str, Any]) -> list[str]:
+        """Match the source and direction on the same discovery record."""
+        source, direction = filters.get('sourceId', ''), filters.get('direction', 'all')
+        if self.imported or not source and direction == 'all':
+            return []
+        sources = [item for item in self.sources if not source or item['paperId'] == source]
+        if source and not sources:
+            return ['未由所选导入论文发现']
+        if direction != 'all' and not any(item['kind'] == direction for item in sources):
+            return ['没有所选引用方向的发现记录']
+        return []
+
     def prefilter_exclusions(self, filters: Mapping[str, Any]) -> list[str]:
-        """Apply metadata criteria independently of AI scores or imported status."""
+        """Apply the discovery scope before checking the metadata groups."""
+        source_exclusions = self.prefilter_source_exclusions(filters)
+        if source_exclusions:
+            return source_exclusions
         groups = filters['groups'] if 'groups' in filters else [filters]
         exclusions = []
         for index, group in enumerate(groups, 1):

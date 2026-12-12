@@ -123,6 +123,8 @@ class WorkflowTests(unittest.TestCase):
             return json.loads(archive.read('papers_download.json'))
 
     def prepare(self):
+        # Exercise the discovery-only input used by existing tasks.
+        self.h.service.save_prefilter(self.h.id, {'includeImported':False})
         self.assertEqual(self.h.import_ids(A)['status'],'completed')
         self.assertEqual(self.h.run('discover')['status'],'completed')
 
@@ -135,7 +137,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(paper['metadataMissing'])
         self.assertIsNone(paper['references'])
         self.assertIsNone(paper['citations'])
-        self.assertEqual(relevance(paper),1)
+        self.assertIsNone(relevance(paper))
         self.assertEqual([c['path'] for c in self.h.http.calls],['/paper/search'])
         self.assertFalse(self.h.http.judgments)
 
@@ -155,7 +157,7 @@ class WorkflowTests(unittest.TestCase):
         workspace=self.h.get()
         self.assertEqual(workspace['importedIds'],[A])
         self.assertEqual(len(workspace['imports']),2)
-        self.assertEqual(workspace['papers'][A]['relevance'],1)
+        self.assertIsNone(workspace['papers'][A]['relevance'])
         self.assertEqual(workspace['papers'][A]['abstract'],'User abstract')
 
     def test_two_incomplete_id_rows_use_one_metadata_batch(self):
@@ -319,7 +321,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(graph_call['payload']['ids'],[A,B])
         workspace=self.h.get()
         self.assertEqual({pid for pid,p in workspace['papers'].items() if not p['imported']},{C,D})
-        self.assertTrue(all(relevance(workspace['papers'][pid])==1 for pid in (A,B)))
+        self.assertTrue(all(relevance(workspace['papers'][pid]) is None for pid in (A,B)))
 
     def test_discovery_never_supplements_missing_metadata_or_creates_a_second_phase(self):
         self.h.import_ids(A)
@@ -427,15 +429,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(all(p['reasoning_effort']=='high' for p in payloads))
         self.assertEqual(task['progress']['done'],6)
         self.assertEqual(task['progress']['total'],6)
-        self.assertEqual(relevance(self.h.get()['papers'][A]),1)
+        self.assertIsNone(relevance(self.h.get()['papers'][A]))
         self.assertIsNone(self.h.get()['papers'][A]['assessment'])
         self.assertFalse(accepted(self.h.get()['papers'][C]))
 
-    def test_only_originals_have_nothing_to_ai_filter(self):
+    def test_imported_papers_are_the_default_ai_scope(self):
         self.h.import_ids(A)
-        with self.assertRaisesRegex(ValueError,'包括导入 paper'):
-            self.h.filter()
-        self.assertFalse(self.h.http.judgments)
+        self.assertEqual(self.h.filter()['params']['paperIds'], [A])
+        self.assertEqual(len(self.h.http.judgments), 1)
 
     def test_ai_source_direction_scope_excludes_imported_and_other_direction(self):
         self.prepare()
@@ -446,14 +447,14 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.h.filter(sourceId=B)
 
-    def test_importing_a_discovered_paper_sets_relevance_to_one_without_ai(self):
+    def test_importing_a_discovered_paper_preserves_the_actual_score(self):
         self.prepare();self.h.filter()
         self.assertFalse(accepted(self.h.get()['papers'][C]))
         self.h.import_ids(C)
         paper=self.h.get()['papers'][C]
         self.assertTrue(paper['imported'])
-        self.assertTrue(accepted(paper))
-        self.assertEqual(relevance(paper),1)
+        self.assertFalse(accepted(paper))
+        self.assertEqual(relevance(paper),0)
         before=len(self.h.http.judgments)
         self.h.filter()
         self.assertEqual(len(self.h.http.judgments)-before,1)
@@ -724,7 +725,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(relevance(self.h.get()['papers'][B]),1)
         restored=Store(self.h.store.path)
         self.assertEqual(restored.get_workspace(self.h.id),self.h.get())
-        self.assertEqual(relevance(restored.get_workspace(self.h.id)['papers'][A]),1)
+        self.assertIsNone(relevance(restored.get_workspace(self.h.id)['papers'][A]))
         self.assertEqual(relevance(restored.get_workspace(self.h.id)['papers'][C]),0)
         self.assertNotIn('relevant', restored.get_workspace(self.h.id)['papers'][B]['assessment'])
 
@@ -737,7 +738,7 @@ class WorkflowTests(unittest.TestCase):
             release.wait(3)
             return [{'relevant':True,'reason':'Yes'} for _ in range(n)]
         self.h.client.judge=judge
-        task=self.h.service.start(self.h.id,'filter',{'query':'Q','model':'M','judgmentsPerPaper':3})
+        task=self.h.service.start(self.h.id,'filter',{'researchQuestion':{'title':'Test label','summary':'Q'},'model':'M','judgmentsPerPaper':3})
         self.assertTrue(entered.wait(3))
         runtime=self.h.service.active[self.h.id]
         with self.assertRaisesRegex(ValueError,'已有任务'):
@@ -761,7 +762,7 @@ class WorkflowTests(unittest.TestCase):
             calls.append(paper['paperId']);entered.set();release.wait(3)
             return [{'relevant':True,'reason':'Yes'} for _ in range(n)]
         self.h.client.judge=judge
-        task=self.h.service.start(self.h.id,'filter',{'query':'Q','model':'M'})
+        task=self.h.service.start(self.h.id,'filter',{'researchQuestion':{'title':'Test label','summary':'Q'},'model':'M'})
         self.assertTrue(entered.wait(3));runtime=self.h.service.active[self.h.id]
         self.h.service.delete_history(task['id']);release.set();runtime['thread'].join(5)
         self.assertEqual(len(calls),1)
@@ -777,7 +778,7 @@ class WorkflowTests(unittest.TestCase):
         task=self.h.filter()
         self.assertEqual(task['status'],'failed')
         self.assertEqual(len(calls),1)
-        self.assertEqual(relevance(self.h.get()['papers'][A]),1)
+        self.assertIsNone(relevance(self.h.get()['papers'][A]))
 
     def test_multi_candidate_requests_parallelize_papers_without_dividing_concurrency_by_n(self):
         self.prepare()
@@ -861,10 +862,10 @@ class WorkflowTests(unittest.TestCase):
         self.h.service.delete_history(task['id'])
         workspace=self.h.get()
         self.assertEqual(set(workspace['papers']),{A,B,C})
-        self.assertTrue(accepted(workspace['papers'][A]))
+        self.assertFalse(accepted(workspace['papers'][A]))
         self.assertIsNone(workspace['papers'][B]['assessment'])
         self.assertIsNone(workspace['papers'][C]['assessment'])
-        self.assertEqual(relevance(workspace['papers'][A]),1)
+        self.assertIsNone(relevance(workspace['papers'][A]))
 
     def test_hyphenated_title_is_searchable_without_losing_exact_title_matching(self):
         self.h.http.search_results['Memory R1']=[record(A,'Memory-R1')]

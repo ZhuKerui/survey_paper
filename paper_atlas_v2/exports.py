@@ -90,19 +90,23 @@ def bibtex_text(papers):
     return '\n\n'.join(output) + '\n' if output else ''
 
 
-def export_bundle(papers, filters=None, pdf_files=None, output=None):
+def export_bundle(papers, filters=None, pdf_files=None, output=None, *, extraction=None):
     papers = [Paper.coerce(p) for p in papers]
     if len({p.paper_id for p in papers}) != len(papers):
         raise ValueError('导出清单中存在重复 paperId。')
     edges = internal_edges(papers)
-    rows, meta_rows, downloads = [HEADERS], [META_HEADERS], []
+    filters = filters or {}
+    score_fields = (['AI 筛选标题', 'AI 筛选任务 ID'] if filters.get('filterLevel') == 'ai' else [])
+    rows, meta_rows, downloads = [HEADERS], [META_HEADERS + score_fields], []
     for paper in papers:
-        rate = paper.export_relevance(filters or {})
+        rate = paper.export_relevance(filters)
         identity = {'简称':paper.label, '论文标题':paper.title}
         rows.append([*identity.values(), paper.paper_id, paper.abstract or ''])
         meta_rows.append([*identity.values(), paper.url, paper.paper_id,
                           paper.citation_count if paper.citation_count is not None else '',
                           paper.date or '', f'{100 * rate:.1f}'.rstrip('0').rstrip('.') + '%' if rate is not None else ''])
+        if score_fields:
+            meta_rows[-1].extend([filters['filterTitle'], filters['filterTaskId']])
         downloads.append({**identity, '论文链接':paper.url, 'paperId':paper.paper_id,
                           '其他链接':download_links(paper)})
     buffer = io.BytesIO() if output is None else None
@@ -112,6 +116,8 @@ def export_bundle(papers, filters=None, pdf_files=None, output=None):
         archive.writestr('papers_download.json', (json.dumps(downloads, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
         archive.writestr('citations.csv', csv_text([['source', 'target'], *sorted(edges)]).encode('utf-8'))
         archive.writestr('papers.bib', bibtex_text(papers).encode('utf-8'))
+        if extraction is not None:
+            archive.writestr('paper-atlas-extraction.json', json.dumps(extraction, ensure_ascii=False, allow_nan=False).encode('utf-8'))
         for filename, path in (pdf_files or {}).items():
             archive.write(path, 'papers/' + filename)
     return buffer.getvalue() if buffer is not None else None, len(edges)

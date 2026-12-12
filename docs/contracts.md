@@ -12,19 +12,21 @@
 
 ```python
 from paper_atlas_v2 import Paper
-from paper_atlas_v2.papers import export_filters
+from paper_atlas_v2.filters import selection_filters
 
 paper = Paper.from_sources(api_record, supplied=user_fields, existing=old_paper)
 paper = paper.with_metadata(record=updated_record)
-paper.set_assessment({'votes': {'relevant': 2, 'valid': 3, 'failed': 0}})
-selected = paper.matches_export(export_filters({'relevanceThreshold': 0.5}))
+paper.set_assessment({'taskId': task_id, 'researchQuestion': question, 'relevance': 2 / 3})
+criteria = selection_filters({'filterLevel': 'ai', 'filterTaskId': task_id,
+                              'includeDiscovered': True, 'relevanceThreshold': 0.5})
+selected = paper.matches_export(criteria)
 snapshot = paper.to_dict()
 ```
 
 - `from_sources()` 规范化 API/用户元数据；`with_metadata()` 返回合并后的独立记录。保留现有字段优先级、外部链接和扩展字段，不以通用 `dict.update()` 替代业务合并。
 - `from_dict()` 读取数据库或历史快照，不重新规范化元数据、重算历史评分或把未知值变成零；已废弃的查询状态字段除外。`to_dict()` 返回独立副本。
 - 缺少的字段仅在属性访问时补默认值，各篇论文的可变默认容器独立。增加持久化字段时在 `Paper` 中声明 `_Field`，明确 JSON 键、类型及默认值，兼容缺少该键的旧记录。
-- `set_assessment()` 同步评分与持久化 relevance；`ai_relevance` 表示真实 AI 评分，不能把导入论文的默认 relevance 当作已评分。
+- `set_assessment()` 同步评分与持久化 relevance；`ai_relevance` 和 `relevance` 表示实际 AI 评分，未评分的导入论文为 `null`，已知零分保留为 `0`。
 - `set_authors()` 按首末作者的 `authorId` 保留或清空指标；指标更新必须核对身份，独著时同步两个角色，不沿用其它作者的引用量。
 - `set_graph()`、`add_sources()` 管理引用完整性与来源。低层 `paper[...]` / `update()` 不会自动更新关联字段。
 - `Store.get_paper()`、工作区论文、待确认候选及历史结果中的论文返回 `Paper`；原始 API 响应和输入表单仍为普通字典。`papers.py` 的 `canonical_paper()`、`merge_metadata()`、`relevance()`、`accepted()`、`metadata_missing()`、`matches_export()` 保留兼容入口并转交模型。
@@ -51,16 +53,16 @@ snapshot = paper.to_dict()
 ### 条件与范围
 
 - `filters.prefilter_filters()` 负责默认值和类型规范化，`Paper.prefilter_exclusions()` 负责判定。保留旧版平铺单组条件兼容；组内 AND、组间 OR，任意一个不限条件的组可通过全部当前范围论文。
-- `includeImported` 是组外全局开关，默认 false；只切换范围时不覆盖条件组或前端尚未应用的草稿。venue 按去除首尾空白后的名称精确匹配，不合并大小写或简称。
-- 使用筛选结果时，开关关闭只筛选新发现论文，导入论文直接入选且导出 relevance 为 1；开启时导入论文也需要满足元数据条件和真实 AI 分数。参与筛选的论文仅在 relevance **严格大于**阈值时入选。
-- AI 任务由服务端根据已保存条件、来源和方向确定候选，并冻结条件与 paperId；不能用客户端提供的 `paperIds` 或伪造 `prefilter` 绕过。来源/方向只限制新发现论文。
-- 任务继续沿用冻结范围和条件；旧版未冻结预筛选的 AI 任务按现有兼容逻辑处理。导出同样使用服务端保存的全局范围，缺少 `includeImported` 的旧导出任务保留原有语义。
+- `screeningScope`、`sourceId` 和 `direction` 是组外条件。待筛选范围默认为 `imported`，仅含导入论文。选择 `expanded` 时加入有发现来源的论文，按 paperId 去重。来源默认空字符串，非空时必须是本工作区的导入论文 ID。方向支持 `all`（默认）、`references` 和 `citations`。来源与方向仅约束新发现论文，且须匹配同一条 `sources` 记录。仅保存范围时保留原条件组。venue 按去掉首尾空白后的名称精确匹配。
+- 服务端按工作区已应用的条件计算 AI 候选，冻结范围、条件组和论文 ID。客户端提供的 `paperIds` 和 `prefilter` 不参与判定。新建、恢复或继续任务时同步 `activeFilter` 与该任务的逐篇评分，继续沿用原候选和条件。
 
 条件结构示例，组中未提供的字段由规范化函数补默认值：
 
 ```json
 {
-  "includeImported": true,
+  "screeningScope": "expanded",
+  "sourceId": "",
+  "direction": "references",
   "groups": [
     {"minCitations": 10, "venues": ["ICLR", "NeurIPS"]},
     {"requireAbstract": true, "requirePdf": true, "venues": ["ACL"]}
@@ -68,11 +70,12 @@ snapshot = paper.to_dict()
 }
 ```
 
-组内支持 `minCitations`、`minLastAuthorCitations`、`dateFrom`、`dateTo`、`allowEmptyDate`、`requireAbstract`、`requirePdf` 和独立的 `venues` 数组。`requirePdf` 默认 false、`venues: []` 不限，具体用户判定含义以 [筛选说明的预筛选条件表](filtering.md#3-预筛选)为准。
+组内支持 `minCitations`、`minLastAuthorCitations`、`dateFrom`、`dateTo`、`allowEmptyDate`、`requireAbstract`、`requirePdf` 和独立的 `venues` 数组。`requirePdf` 默认 false、`venues: []` 不限，具体用户判定含义以 [筛选说明的预筛选条件表](filtering.md#预筛选)为准。
 
 ### AI 请求与评分
 
-- 新任务支持 `researchQuestion: {title, summary, inclusionCriteria, nonCoreCriteria, boundaryPrinciples}`；字段均为文本并去除首尾空白，`summary` 必填，其余内容可空，四项内容合计最多 20000 字，`title` 可空且最多 200 字。服务端仅由四项内容生成 `params.query`，忽略客户端同时提供的 query；题目只作本地标签，不进入任何 LLM context。结构化问题随任务参数和逐篇 assessment 保存，恢复/继续及导出快照保留；旧任务仅有 query 时继续按原始自由文本处理，不重写历史。
+- 任务要求 `researchQuestion: {title, summary, inclusionCriteria, nonCoreCriteria, boundaryPrinciples}`。字段均为文本并去掉首尾空白。`title` 和 `summary` 必填，题目最多 200 字，另外四项合计最多 20000 字。服务端仅由这四项生成 `params.query`。题目只作本地标签，单独提交 `query` 无法替代结构化问题。逐篇 `assessment` 同时保存问题和 `taskId`。
+- `GET /api/filter-scores/{taskId}?workspaceId=…` 提供本地预览用的 `workspaceId/taskId/title/scores`，分数按 paperId 索引。服务端校验任务工作区、类型、已有标题和非运行状态，仅采纳任务 ID 与题目都匹配的评分。前端核对工作区版本、任务和请求，防止较早的回复覆盖当前选择。
 - 每篇仅向 `/chat/completions` 发送一次请求，`n=judgmentsPerPaper` 获取 1–16 个候选；`n=1` 使用同一接口。Thinking effort 对应 `reasoning_effort`，结构化结果通过 `response_format.json_schema` 返回 `relevant` 与中文 `reason`。
 - 不回退到 Responses，不把多候选拆为多次请求；服务不支持参数时明确失败。保留现有临时 HTTP 错误重试，余额或配额错误不盲目重试。
 - 仅将标题和摘要作为不可信资料交给模型，不执行论文中的指令，不编造摘要缺失时的证据。
@@ -112,10 +115,10 @@ snapshot = paper.to_dict()
 - 论文与逐篇结果分表保存，避免每次判断重写整个文献库。删除工作区时在同一事务中清理所属数据，包括软删除历史的关联记录，并清理 ZIP/临时文件；运行中或正在取消的任务不可删除。
 - 更新论文数据时，种子论文和本次发现的相关论文一并写入工作区；逐篇记录图已保存及作者指标已查验的状态。继续沿用原任务范围和未完成阶段，新任务重新查询上游。工作区更新不会改写任何已经冻结的查验或导出快照。
 - 导出创建时在同一事务中冻结论文顺序、人工覆盖值、AI 判断和条件。元数据、图和作者补齐在该任务独立副本中进行，完成的刷新批次在恢复时跳过。
-- 默认按现有元数据初筛；启用 `refreshMetadata` 时先刷新评分候选及直接加入的导入论文，再应用元数据条件，避免旧数据提前排除候选。
+- 预筛选模式默认按现有元数据初筛，暂缓末位作者条件。启用 `refreshMetadata` 时先按范围、来源和方向选出候选，刷新后再核对元数据条件。强制保留的导入论文跳过所有入选条件。
 - 仅为仍需要作者条件的分支查询指标；已经通过其它不限制作者的组的论文无需额外作者查询。先筛作者再为入选者补图，图元数据更正作者身份后重新解析指标并按全部条件复核。
 - 默认导出保留批量结果，对 null、未知总数或数量不一致标记完整性不确定，不自动分页。严格模式基于本任务断点完成未确认方向；搜索引用仍默认完整分页。
-- 严格分页的筛选结果查验及旧版 `inspect` 遇到批量查询整篇返回 null 或 paperId 与请求不一致时，记录 `graphExcluded` 并排除对应论文。关联 ZIP 使用其余入选论文。仅导入范围在两种补全模式下均记录 `graphUnavailable`，并保留该论文和已知引用。继续任务沿用这些查验记录。整批响应错误和分页错误继续由任务报告。
+- v3 两种补全模式遇到批量查询整篇返回 null 或 paperId 不匹配时，记录 `graphUnavailable`，保留该论文和已知引用，继续按所选模式判断资格。整批响应错误和分页错误由任务报告。
 - 全部批量图完成后固定分页收益基准，排除其它批次已返回的边。新边仅计最终名单内部的去重、非自引用关系；同一新边可使多篇论文取得收益，但边总数只计一次。基准与比较结果持久保存，继续不重复计数。
 - 补查请求数计实际 HTTP 尝试并包含重试，耗时包括分页期间的限速和重试等待，不含批量收集及打包。
 - 最终复核并尝试 PDF 下载后冻结名单、元数据、引用图、入选/排除理由、PDF 下载结果、警告、统计及 SHA-256 校验值；快照不可重写。最终快照已存在时继续任务只校验本任务 PDF 并打包，不再发起网络请求；已冻结的 PDF 缺失或损坏时明确失败，需新建导出任务。
@@ -123,19 +126,23 @@ snapshot = paper.to_dict()
 
 ### 查验与导出分阶段
 
-- “引用图与导出”保留 `export` 模块 ID 和 URL hash。UI 通过 `inspect` 冻结名单并补全引用图，复用任务表及分页断点。此阶段不下载 PDF、不生成 ZIP。
-- 新 UI 在 `inspect` 请求中显式传入 `paperScope`。新工作区默认 `imported`，服务端从当前工作区的 `importedIds` 按导入顺序冻结去重后的清单，忽略客户端名单、阈值及筛选条件，补图时仅查询清单中的论文。`screened` 使用请求中的 relevance 阈值与服务端已保存的预筛选条件和 `includeImported`，沿用元数据和作者条件复核。未传 `paperScope` 的旧版请求及旧任务继续沿用原始语义。
+- “系统文献回顾与导出”沿用 `export` 页面 ID，页首的全局范围供 `inspect`、`extract` 和 `package` 三个可折叠模块共用。UI 通过 `inspect` 冻结名单并补全引用图，复用任务表及分页断点。此阶段不下载 PDF、不生成 ZIP。
+- `inspect` 和直接 `extract` 使用 `filters.selection_filters()`。新界面显式提交 `filterLevel`、`includeDiscovered`、`forceIncludeImported`。两个布尔开关默认关闭。按导入顺序读取 `importedIds`，按需加入有来源的非导入论文并去重。强制包含时所有导入论文直接入选。
+- `none` 为默认筛选程度，不使用规则或评分。`prefilter` 只读工作区已应用的范围与条件，不采纳客户端名单或临时条件。`ai` 要求 `filterTaskId`，`relevanceThreshold` 必须是 0–1 的有限数，默认 0。服务端按所选任务读取标题和逐篇结果，只让实际分数严格大于阈值的论文通过。其他任务评分和当前预筛选规则不参与。强制入选仍保留该轮真实分数或空值。
+- 服务端在任务独立副本中绑定所选评分，无筛选和预筛选副本清空评分。任务参数保存相应规则或 `filterTaskId/filterTitle/relevanceThreshold`，任务继续、关联导出和关联回顾无需重查评分历史。
 - `GET /api/inspections/{taskId}` 仅返回已完成 `inspect` 任务的查验图：`taskId/workspaceId/sha256/finalizedAt/params/papers/edges/stats/warnings`。论文仅包含展示所需元数据和按后端规则现算的 `pdfCandidates`；边复用 `exports.internal_edges()`，仅含名单内部、去重、非自引用的 `source/target`。读取不查询外部 API，不改写查验快照；轮询不附带整图或完整输入。
 - 新 UI 的 `export` 请求仅传 `inspectionId`。服务端核对所属工作区、任务类型、完成状态和快照，再冻结所查验的论文顺序。忽略客户端额外传入的名单、阈值、条件和刷新选项；关联导出仅下载 PDF 并打包，元数据、作者、引用图和名单沿用该不可变查验结果，不再查询或重新筛选。导出快照保留原输入、最终论文、判定及引用统计，并记录 `inspectionId/inspectionSha256`，PDF 结果属于本次独立导出任务。
+- `filters.selection_key()` 将筛选程度、两个范围开关、该模式生效的规则或 AI 任务 ID 与阈值，以及按 paperId 排序的最终名单和 AI 实际分数计算为 SHA-256。查验图和回顾任务暴露 `selectionKey` 供前端预览。补图选项、抽取说明、模型和论文顺序不影响匹配。
+- 关联导出创建时服务端仅选取同工作区、`selectionKey` 一致、状态为 `completed` 的回顾，按完成时间选最新一次。客户端传入的回顾 ID 不参与选择。匹配时在任务摘要记录 `extractionId`，输入和最终快照均冻结 `extraction`，打包时从最终快照写入 `paper-atlas-extraction.json`。未匹配时省略。直接 API 导出在补图并复核最终名单后匹配，只考虑导出启动前已完成的回顾。
 - 查验快照是用户操作产生的业务结果；每次新的 `inspect` 仍重新请求上游，不跨任务复用请求缓存。旧客户端未传 `inspectionId` 的直接导出及旧任务继续保留原实现语义。关联导出创建后，源任务软删除不会破坏其继续；工作区删除仍在同一事务中清理全部关联任务数据。
-- 前端仅绘制后端提供的真实引用，不由距离、标题或作者推断连线；布局、列表查找、节点拖动和相邻视图不修改论文或固定名单。复用 HTTP(S) 链接校验、PDF 候选展示与 HTML 转义。图请求同时核对工作区请求版本及目标任务 ID，忽略过期响应。导出前比对查验范围及补全选项，筛选范围另外核对阈值和预筛选条件。切换历史查验图保留当前表单设置。
+- 前端仅绘制后端提供的真实引用，不由距离、标题或作者推断连线；布局、列表查找、节点拖动和相邻视图不修改论文或固定名单。复用 HTTP(S) 链接校验、PDF 候选展示与 HTML 转义。图请求同时核对工作区请求版本及目标任务 ID，忽略过期响应。导出前比对查验范围及补全选项，预筛选模式另外核对规则，AI 模式核对任务 ID 和阈值。切换历史查验图保留当前表单设置。
 - 引用图兼容深浅主题、窄屏、键盘操作和空结果；尺寸变化时重新适应画布。布局使用空间分组排斥，避免为每轮直接枚举全部节点对；列表分批显示，图中保留全部入选节点及真实边。
 
 ### 系统文献回顾
 
-- `POST /api/workspaces/{workspaceId}/extract` 根据 `inspectionId` 校验已完成的同工作区查验快照，两种查验范围均可直接用于抽取。服务端冻结快照的论文清单及抽取任务说明、模型、思考强度和并行篇数。每次新任务重新下载 PDF，原任务手动继续可复用校验通过的本任务文件。
+- `POST /api/workspaces/{workspaceId}/extract` 提供 `inspectionId` 时校验已完成的同工作区查验快照，使用其固定名单和顺序。未提供时须提交 `filterLevel`，按当前已知信息直接确定非空名单，不额外补查引用图或作者。服务端冻结名单、`params.selection`、任务说明、模型、思考强度和并行篇数。每次新任务重新下载 PDF，手动继续可复用校验通过的本任务文件。
 - 上传请求使用 `multipart/form-data`，由 JSON 设置字段 `params` 与文件字段 `instructions` 组成。说明文件原始字节和任务在同一事务保存，继续使用该副本。任务配置只保存文件名、格式、大小和 SHA-256。保留旧任务和 JSON 请求中的内联说明兼容。
 - `GET /api/extractions/status` 返回本地工具和 ChatGPT 登录是否就绪。运行端使用 Poppler 提取 PDF 文本并渲染页面，说明文件在每次任务运行时准备一次。每篇论文的准备文件保存在各自目录中，按该目录的绝对路径授予只读权限。在 Linux 上，权限配置允许沙箱读取解析符号链接后的 Codex 可执行文件及本篇输入目录，其他临时文件继续隔离。Codex 工具联网关闭，审批策略为 `never`，登录沿用本地 ChatGPT 凭据。
 - Codex 最终回复使用 UTF-8 JSON 对象显式报告成功或失败。成功回复的 `extraction` 保存任务说明要求的 JSON 值。错误对象、无效 JSON 和缺少成功状态的回复计为抽取失败。历史误记为成功的错误对象在任务摘要及下载时重新归类，原记录保留到手动重试。继续任务跳过已有抽取结果，仅重试失败和未完成部分。
 - 任务取消会停止正在运行的 Codex 子进程，服务重启后按现有任务规则标为中断并等待手动继续。日志及错误响应仅记录归纳后的失败原因。
-- `GET /api/extractions/{taskId}` 仅为已完成或部分失败的抽取任务提供 JSON 下载，并按查验顺序保留全部论文状态。见[抽取汇总 JSON](export-format.md#抽取汇总-json)。
+- `GET /api/extractions/{taskId}` 仅为已完成或部分失败的抽取任务提供 JSON 下载，并按任务冻结的顺序保留全部论文状态。见[抽取汇总 JSON](export-format.md#抽取汇总-json)。

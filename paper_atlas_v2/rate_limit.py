@@ -1,4 +1,4 @@
-"""Process-shared Semantic Scholar request pacing for Paper Atlas v2."""
+"""Process-shared Semantic Scholar request pacing for Paper Atlas v3."""
 from contextlib import contextmanager
 from datetime import timezone
 from email.utils import parsedate_to_datetime

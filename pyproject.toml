@@ -1,7 +1,7 @@
 [project]
 name = "semantic-scholar-dashboard"
 version = "0.1.0"
-description = "Paper Atlas v2: literature discovery, AI filtering and citation graph export"
+description = "Paper Atlas v3: literature discovery, AI filtering and citation graph export"
 requires-python = ">=3.10"
 dependencies = []
 

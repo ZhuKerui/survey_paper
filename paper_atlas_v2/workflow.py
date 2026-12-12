@@ -15,7 +15,8 @@ from . import codex_agent
 from .paper import Paper
 from .export_files import ExportFiles
 from .exports import internal_edges
-from .filters import export_filters, prefilter_filters, prefilter_groups, without_author_filter
+from .filters import (DISCOVERY_SCOPE_KEYS, PREFILTER_SCOPE_KEYS, export_filters, prefilter_filters,
+                      prefilter_groups, selection_filters, selection_key, without_author_filter)
 from .papers import identifier_from_url, input_paper, parse_csv, title_key
 
 
@@ -63,7 +64,7 @@ class TaskContext:
 class Service:
     def __init__(self, store, client=None, export_dir=None, agent=None):
         self.store, self.client = store, client or APIClient(store)
-        self.export_dir = Path(export_dir or store.path.parent / 'exports_v2')
+        self.export_dir = Path(export_dir or store.path.parent / 'exports_v3')
         self.export_files = ExportFiles(self.store, self.client, self.export_dir)
         self.agent = agent if agent is not None else codex_agent.CodexAgent()
         self.lock = threading.RLock()
@@ -116,37 +117,134 @@ class Service:
         if any(row['status'] not in ('resolved', 'ignored') for row in workspace['imports']):
             raise ValueError('仍有未匹配的导入行，请先确认候选、继续导入或移除待匹配行。')
 
-    def candidates(self, workspace, params):
-        source = params.get('sourceId', '')
-        kind = params.get('direction', 'all')
+    @staticmethod
+    def _validate_prefilter_source(workspace, criteria):
+        source = criteria.get('sourceId', '')
         if source and source not in workspace['importedIds']:
             raise ValueError('筛选来源必须是已导入论文。')
-        if kind not in ('all', 'references', 'citations'):
-            raise ValueError('无效的筛选方向。')
-        criteria = prefilter_filters(workspace.get('prefilter', {}))
-        return [p for p in workspace['papers'].values() if p.matches_prefilter(criteria) and
-                (criteria.get('includeImported', False) if p.imported else any(
-            (not source or item['paperId'] == source) and (kind == 'all' or item['kind'] == kind)
-            for item in p.sources))]
+
+    def _filter_criteria(self, workspace, params, *, legacy_task=False):
+        saved = workspace.get('prefilter', {})
+        # Older clients supplied the discovery scope with the AI request.
+        if legacy_task or 'includeImported' in saved and not any(key in saved for key in DISCOVERY_SCOPE_KEYS):
+            saved = {key:value for key,value in saved.items() if key not in DISCOVERY_SCOPE_KEYS}
+            saved.update({key:params[key] for key in DISCOVERY_SCOPE_KEYS if key in params})
+        criteria = prefilter_filters(saved)
+        if 'includeImported' not in criteria:
+            criteria.setdefault('screeningScope', 'imported')
+        self._validate_prefilter_source(workspace, criteria)
+        return criteria
+
+    @staticmethod
+    def candidates(workspace, criteria):
+        return [p for p in workspace['papers'].values()
+                if p.in_screening_scope(criteria) and p.matches_prefilter(criteria)]
 
     def save_prefilter(self, workspace_id, params):
         criteria = prefilter_filters(params)
         with self.lock:
             self._idle(workspace_id)
             def apply(workspace):
-                previous = workspace.get('prefilter', {})
-                if set(params) == {'includeImported'}:
-                    workspace['prefilter'] = {**previous, 'includeImported':criteria['includeImported']}
+                self._validate_prefilter_source(workspace, criteria)
+                previous = dict(workspace.get('prefilter', {}))
+                if 'screeningScope' in criteria:
+                    previous.pop('includeImported', None)
+                if 'includeImported' in criteria:
+                    previous.pop('screeningScope', None)
+                if params and set(params).issubset(PREFILTER_SCOPE_KEYS):
+                    workspace['prefilter'] = {**previous, **{key:criteria[key] for key in params}}
                 else:
-                    scope = {key:previous[key] for key in ('includeImported',) if key in previous}
+                    scope = {key:previous[key] for key in PREFILTER_SCOPE_KEYS if key in previous}
                     workspace['prefilter'] = {**scope, **criteria}
             self.store.mutate_workspace(workspace_id, apply)
         return self.store.get_workspace(workspace_id)
+
+    def _filter_results(self, task_id, workspace_id):
+        task = self.store.get_task(task_id)
+        if task['kind'] != 'filter' or task['workspaceId'] != workspace_id:
+            raise ValueError('请选择当前工作区的 AI 筛选任务。')
+        title = task['params'].get('researchQuestion', {}).get('title')
+        if not title or task['status'] in ('running', 'cancelling'):
+            raise ValueError('请选择已结束且有标题的 AI 筛选任务。')
+        assessments = {r['paper'].paper_id:r['assessment'] for r in task['results']
+                       if r['assessment'].get('taskId') == task_id
+                       and r['assessment'].get('researchQuestion', {}).get('title') == title}
+        return title, assessments
+
+    def filter_scores(self, task_id, workspace_id):
+        """Return just the selected task's scores for the local count preview."""
+        with self.lock:
+            title, assessments = self._filter_results(task_id, workspace_id)
+            return {'workspaceId':workspace_id, 'taskId':task_id, 'title':title,
+                    'scores':{pid:Paper(assessment=value).ai_relevance for pid,value in assessments.items()}}
+
+    def _selection(self, workspace, params, *, graph=False):
+        """Resolve the list once from workspace data, without changing live assessments."""
+        filters = selection_filters(params)
+        assessments = {}
+        if filters['filterLevel'] == 'prefilter':
+            criteria = self._filter_criteria(workspace, {})
+            criteria.pop('includeImported', None)
+            criteria.setdefault('screeningScope', 'imported')
+            filters.update(criteria)
+        elif filters['filterLevel'] == 'ai':
+            filters['filterTitle'], assessments = self._filter_results(filters['filterTaskId'], workspace['id'])
+
+        # A graph task can resolve missing author metrics and refresh metadata before rechecking.
+        initial = filters
+        if graph and filters['filterLevel'] == 'prefilter':
+            initial = ({**filters, 'groups':[prefilter_filters({})]} if params.get('refreshMetadata')
+                       else without_author_filter(filters))
+        papers = workspace['papers']
+        ids = dict.fromkeys(workspace['importedIds'])
+        if filters['includeDiscovered']:
+            ids.update(dict.fromkeys(pid for pid,p in papers.items() if not p.imported and p.sources))
+        selected = []
+        for pid in ids:
+            paper = papers[pid]  # A private workspace read, never written back as a whole
+            paper.set_assessment(assessments.get(pid))
+            if paper.matches_export(initial):
+                selected.append(paper)
+        return filters, selected
+
+    @staticmethod
+    def _legacy_export_selection(workspace, kind, params, refresh):
+        scope = params.get('paperScope', 'screened') if kind == 'inspect' else 'screened'
+        if scope not in ('imported', 'screened'):
+            raise ValueError('请选择有效的引用图论文范围。')
+        explicit_scope = kind == 'inspect' and 'paperScope' in params
+        if scope == 'imported':
+            export_papers = [workspace['papers'][pid] for pid in dict.fromkeys(workspace['importedIds'])]
+            filters = {}
+        else:
+            saved = {key:value for key,value in workspace.get('prefilter', {}).items() if key != 'screeningScope'}
+            if explicit_scope:
+                criteria = {**saved, 'relevanceThreshold':params.get('relevanceThreshold', 0)}
+            else:
+                # Legacy requests can replace grouped criteria with explicit flat fields.
+                if 'groups' not in params and any(key in params for key in prefilter_filters({})):
+                    saved = {key:value for key,value in saved.items() if key != 'groups'}
+                if 'includeImported' in params and type(params['includeImported']) is not bool:
+                    raise ValueError('包括导入 paper 必须是布尔值。')
+                criteria = {**saved, **{key:value for key,value in params.items()
+                                        if key not in DISCOVERY_SCOPE_KEYS}}
+            filters = export_filters({**criteria, 'includeImported':saved.get('includeImported', False)})
+            # Resolve unknown author metrics inside the resumable task.
+            initial_filters = without_author_filter(filters)
+            if refresh:
+                export_papers = [p for p in workspace['papers'].values() if
+                                 p.matches_export_score(filters) and not p.prefilter_source_exclusions(filters)]
+            else:
+                export_papers = [p for p in workspace['papers'].values() if p.matches_export(initial_filters)]
+        if explicit_scope:
+            filters['paperScope'] = scope
+        return filters, export_papers
 
     def start(self, workspace_id, kind, params=None, background=True, *, instruction_upload=None):
         params = copy.deepcopy(params or {})
         export_papers = None
         instruction_content = None
+        extraction = None
         if kind not in ('import', 'refresh', 'discover', 'filter', 'inspect', 'export', 'extract'):
             raise ValueError('无效的模块。')
         with self.lock:
@@ -172,28 +270,45 @@ class Service:
                     raise ValueError('请先导入至少一篇论文。')
                 params = {'paperIds':list(dict.fromkeys(workspace['importedIds']))}
             elif kind == 'extract':
-                source = self._inspection_snapshot(params.get('inspectionId'), workspace_id)
+                if 'inspectionId' in params:
+                    source = self._inspection_snapshot(params['inspectionId'], workspace_id)
+                    scope = {'inspectionId':source['taskId'], 'inspectionSha256':source['sha256']}
+                    if 'filterLevel' in source['params']:
+                        scope['selection'] = {k:v for k,v in source['params'].items() if k != 'paperIds'}
+                    export_papers = [Paper.from_dict(p) for p in source['papers']]
+                else:
+                    self._ready(workspace)
+                    if 'filterLevel' not in params:
+                        raise ValueError('请选择查验结果或设置回顾范围。')
+                    selection, export_papers = self._selection(workspace, params)
+                    if not export_papers:
+                        raise ValueError('当前回顾范围没有入选论文。')
+                    scope = {'selection':selection}
                 instruction_file = None
                 if instruction_upload is not None:
                     filename, instruction_content = instruction_upload
                     instruction_file = codex_agent.instruction_metadata(filename, instruction_content)
-                params = self._extraction_params(params, source, instruction_file)
-                export_papers = [Paper.from_dict(p) for p in source['papers']]
+                params = {**scope, **self._extraction_params(params, instruction_file)}
             else:
                 self._ready(workspace)
                 if kind == 'discover':
                     params = {}
                 if kind == 'filter':
                     self._validate_filter(params)
-                    candidates = self.candidates(workspace, params)
+                    criteria = self._filter_criteria(workspace, params)
+                    candidates = self.candidates(workspace, criteria)
                     if not candidates:
-                        raise ValueError('当前范围内没有通过预筛选的论文；请调整条件、来源范围或“包括导入 paper”选项。')
+                        raise ValueError('当前范围内没有通过预筛选的论文；请调整待筛选范围或预筛选条件。')
                     params['paperIds'] = [p.paper_id for p in candidates]
-                    params['prefilter'] = prefilter_filters(workspace.get('prefilter', {}))
+                    params['prefilter'] = criteria
+                    for key, default in (('sourceId', ''), ('direction', 'all')):
+                        if key in params:
+                            params[key] = criteria.get(key, default)
                 if kind == 'export' and 'inspectionId' in params:
                     inspection_id = params['inspectionId']
                     source = self._inspection_snapshot(inspection_id, workspace_id)
                     export_papers = [Paper.from_dict(p) for p in source['papers']]
+                    extraction = self._matching_extraction(workspace_id, source['params'], export_papers)
                     # A linked export always uses exactly the graph the user inspected.
                     params = {**source['params'], 'inspectionId':inspection_id,
                               'paperIds':[p.paper_id for p in export_papers]}
@@ -204,44 +319,26 @@ class Service:
                         raise ValueError('严格分页补全必须是布尔值。')
                     if type(refresh) is not bool:
                         raise ValueError('刷新后导出必须是布尔值。')
-                    scope = params.get('paperScope', 'screened') if kind == 'inspect' else 'screened'
-                    if scope not in ('imported', 'screened'):
-                        raise ValueError('请选择有效的引用图论文范围。')
-                    explicit_scope = kind == 'inspect' and 'paperScope' in params
-                    if scope == 'imported':
-                        export_papers = [workspace['papers'][pid] for pid in dict.fromkeys(workspace['importedIds'])]
-                        filters = {}
+                    if any(key in params for key in ('filterLevel', 'includeDiscovered', 'forceIncludeImported', 'filterTaskId')):
+                        filters, export_papers = self._selection(workspace, params, graph=True)
                     else:
-                        saved = workspace.get('prefilter', {})
-                        if explicit_scope:
-                            criteria = {**saved, 'relevanceThreshold':params.get('relevanceThreshold', 0)}
-                        else:
-                            # Legacy requests can replace grouped criteria with explicit flat fields.
-                            if 'groups' not in params and any(key in params for key in prefilter_filters({})):
-                                saved = {key:value for key,value in saved.items() if key != 'groups'}
-                            if 'includeImported' in params and type(params['includeImported']) is not bool:
-                                raise ValueError('包括导入 paper 必须是布尔值。')
-                            criteria = {**saved, **params}
-                        filters = export_filters({**criteria, 'includeImported':saved.get('includeImported', False)})
-                        # Resolve unknown author metrics inside the resumable task.
-                        initial_filters = without_author_filter(filters)
-                        export_papers = [p for p in workspace['papers'].values() if
-                                         (p.matches_export_score(filters) if refresh else p.matches_export(initial_filters))]
+                        filters, export_papers = self._legacy_export_selection(workspace, kind, params, refresh)
                     params = {'paperIds':[p.paper_id for p in export_papers],
                               'strictPagination':strict, 'refreshMetadata':refresh, **filters}
-                    if explicit_scope:
-                        params['paperScope'] = scope
             task = {'id':uuid.uuid4().hex, 'workspaceId':workspace_id, 'kind':kind, 'params':params,
                     'created':time.time(), 'status':'running', 'message':'正在准备…', 'error':'', 'warnings':[],
                     'progress':{'started':time.time(), 'updated':time.time(), 'done':0, 'total':0, 'unit':'篇'}}
+            if kind == 'extract':
+                task['selectionKey'] = selection_key(params.get('selection', {}), export_papers)
+            if extraction is not None:
+                task['extractionId'] = extraction['taskId']
             if export_papers is None:
                 self.store.create_task(task)
             else:
-                self.store.create_task(task, export_papers=export_papers, instruction_content=instruction_content)
+                self.store.create_task(task, export_papers=export_papers, instruction_content=instruction_content,
+                                       extraction=extraction)
             if kind == 'filter':
-                for paper_id in params['paperIds']:
-                    self.store.edit_paper(workspace_id, paper_id, lambda p:p.set_assessment(None))
-                self.store.mutate_workspace(workspace_id, lambda w:w.update(activeFilter=task['id']))
+                self._activate_filter(task, [])
             runtime = {'task':task, 'cancel':threading.Event()}
             self.active[workspace_id] = runtime
             if background:
@@ -254,38 +351,36 @@ class Service:
 
     @staticmethod
     def _validate_filter(params):
-        if 'researchQuestion' in params:
-            question = params['researchQuestion']
-            if not isinstance(question, dict):
-                raise ValueError('研究问题必须包含结构化的文本字段。')
-            fields = (('title', '研究问题题目'), ('summary', 'Survey 核心问题（一句话）'),
-                      ('inclusionCriteria', '核心准入条件'), ('nonCoreCriteria', '不作为核心纳入条件'),
-                      ('boundaryPrinciples', '边界原则'))
-            normalized = {}
-            for key, label in fields:
-                value = question.get(key, '')
-                if not isinstance(value, str):
-                    raise ValueError(f'{label}必须是文本。')
-                normalized[key] = value.strip()
-            if not normalized['summary']:
-                raise ValueError('请用一句话概述 Survey 的核心问题。')
-            if len(normalized['title']) > 200:
-                raise ValueError('研究问题题目最多 200 字。')
-            if sum(len(normalized[key]) for key, _ in fields[1:]) > 20000:
-                raise ValueError('研究问题的四项内容合计最多 20000 字。')
-            # Only these four content fields enter the model context. The title
-            # is a local label, and a client-supplied query cannot override them.
-            params['researchQuestion'] = normalized
-            params['query'] = '\n\n'.join(f'{label}：\n{normalized[key] or "（未设置）"}'
-                                          for key, label in fields[1:]) + (
-                '\n\n请围绕核心问题判断相关性，并遵守核心准入条件和边界原则。'
-                '“不作为核心纳入条件”中列出的因素不得单独作为必须满足的门槛；'
-                '未设置的部分不增加额外条件。')
-        query, model = params.get('query'), params.get('model')
-        if (not isinstance(query, str) or not query.strip()
-                or 'researchQuestion' not in params and len(query) > 20000
-                or not isinstance(model, str) or not model.strip()):
-            raise ValueError('请填写筛选要求和模型。')
+        question = params.get('researchQuestion')
+        if not isinstance(question, dict):
+            raise ValueError('请填写研究问题题目 / 标签和核心问题。')
+        fields = (('title', '研究问题题目'), ('summary', 'Survey 核心问题（一句话）'),
+                  ('inclusionCriteria', '核心准入条件'), ('nonCoreCriteria', '不作为核心纳入条件'),
+                  ('boundaryPrinciples', '边界原则'))
+        normalized = {}
+        for key, label in fields:
+            value = question.get(key, '')
+            if not isinstance(value, str):
+                raise ValueError(f'{label}必须是文本。')
+            normalized[key] = value.strip()
+        if not normalized['summary']:
+            raise ValueError('请用一句话概述 Survey 的核心问题。')
+        if not normalized['title']:
+            raise ValueError('请填写研究问题题目 / 标签。')
+        if len(normalized['title']) > 200:
+            raise ValueError('研究问题题目最多 200 字。')
+        if sum(len(normalized[key]) for key, _ in fields[1:]) > 20000:
+            raise ValueError('研究问题的四项内容合计最多 20000 字。')
+        # Only these four content fields enter the model context. The title
+        # is a local label, and a client-supplied query cannot override them.
+        params['researchQuestion'] = normalized
+        params['query'] = '\n\n'.join(f'{label}：\n{normalized[key] or "（未设置）"}'
+                                      for key, label in fields[1:]) + (
+            '\n\n请围绕核心问题判断相关性，并遵守核心准入条件和边界原则。'
+            '“不作为核心纳入条件”中列出的因素不得单独作为必须满足的门槛；'
+            '未设置的部分不增加额外条件。')
+        if not isinstance(params.get('model'), str) or not params['model'].strip():
+            raise ValueError('请填写筛选模型。')
         if not os.getenv('OPENAI_API_KEY', '').strip():
             raise ValueError('服务器未配置 OPENAI_API_KEY。')
         if params.get('effort', 'default') not in EFFORTS:
@@ -337,11 +432,13 @@ class Service:
                 self._validate_filter(task['params'])
                 if 'prefilter' not in task['params']:
                     workspace = self.store.get_workspace(task['workspaceId'])
-                    allowed = {paper.paper_id for paper in self.candidates(workspace, task['params'])}
+                    criteria = self._filter_criteria(workspace, task['params'], legacy_task=True)
+                    allowed = {paper.paper_id for paper in self.candidates(workspace, criteria)}
                     selected = [pid for pid in task['params']['paperIds'] if pid in allowed]
                     if not selected:
                         raise ValueError('当前预筛选条件下没有需要继续 AI 筛选的论文。')
-                    task['params'].update(paperIds=selected, prefilter=prefilter_filters(workspace.get('prefilter', {})))
+                    task['params'].update(paperIds=selected, prefilter=criteria)
+                self._activate_filter(task, self.store.get_task(task_id)['results'])
             task.update(status='running', error='', message='正在从已保存的数据继续…')
             task['progress'] = {'started':time.time(), 'updated':time.time(), 'done':0, 'total':0, 'unit':'篇'}
             self.store.save_task(task)
@@ -691,14 +788,14 @@ class Service:
     def _run_filter(self, ctx):
         task, workspace_id = ctx.task, ctx.task['workspaceId']
         params = task['params']
-        include_imported = params.get('prefilter', {}).get('includeImported', False)
+        include_imported = params['prefilter'].get('includeImported', True)
         judgments = params.get('judgmentsPerPaper', 1)
         old_results = self.store.get_task(task['id'])['results']
         done_ids = {r['paper'].paper_id for r in old_results
                     if r['assessment'].get('complete') and not r['assessment'].get('error')
                     and r['assessment'].get('votes', {}).get('valid', 0) >= judgments}
         targets = [self.store.get_paper(workspace_id, pid) for pid in params['paperIds'] if pid not in done_ids]
-        targets = [p for p in targets if p and (include_imported if p.imported else p.sources)]
+        targets = [p for p in targets if p and (include_imported or not p.imported)]
         ctx.plan(len(targets) * judgments, '次判定')
         fatal, claim_lock = threading.Event(), threading.Lock()
         remaining = iter(targets)
@@ -749,8 +846,7 @@ class Service:
                     continue
                 assessment = {**self._combine(verdicts, judgments), 'taskId':task['id'], 'query':params['query'],
                               'model':params['model'], 'updated':time.time()}
-                if 'researchQuestion' in params:
-                    assessment['researchQuestion'] = copy.deepcopy(params['researchQuestion'])
+                assessment['researchQuestion'] = copy.deepcopy(params['researchQuestion'])
                 if include_imported:
                     assessment['includeImported'] = True
                 with self.lock:
@@ -814,7 +910,7 @@ class Service:
     def _resolve_export_authors(self, papers, filters, ctx):
         groups = prefilter_groups(filters)
         pending = [p for p in papers if
-                   not (p.imported and filters.get('includeImported') is False) and
+                   not (p.imported and (filters.get('forceIncludeImported') or filters.get('includeImported') is False)) and
                    not any(group.get('minLastAuthorCitations') is None and p.matches_prefilter(group) for group in groups)
                    and any(group.get('minLastAuthorCitations') is not None and
                            p.matches_prefilter(without_author_filter(group)) for group in groups)]
@@ -840,7 +936,8 @@ class Service:
         excluded = {w['paperId']:w['message'] for w in ctx.task['warnings'] if w['kind'] == 'graphExcluded'}
         unavailable = {w['paperId'] for w in ctx.task['warnings'] if w['kind'] == 'graphUnavailable'}
         papers = self.store.export_papers(ctx.task['id'])
-        filters = export_filters({'includeImported':False} if imported_only else ctx.task['params'])
+        options = ctx.task['params']
+        filters = options if 'filterLevel' in options else export_filters({'includeImported':False} if imported_only else options)
         if ctx.task['params']['refreshMetadata']:
             pending = self.store.export_papers(ctx.task['id'], pending_refresh=True)
             ctx.plan(len(pending))
@@ -879,7 +976,7 @@ class Service:
             ctx.check()
             paper = by_id[pid]
             message = f'《{paper.title or paper.label or pid}》：{reason}'
-            if imported_only:
+            if imported_only or 'filterLevel' in filters:
                 ctx.warning(pid, message + ' 已保留论文和此前已知的引用关系。', 'graphUnavailable')
             else:
                 ctx.warning(pid, message, 'graphExcluded')
@@ -889,7 +986,7 @@ class Service:
         unavailable_handlers = {
             'on_missing':lambda pid:unavailable_graph(pid, 'Semantic Scholar 未返回该论文的引用数据。'),
             'on_mismatch':lambda pid:unavailable_graph(pid, 'Semantic Scholar 返回的 paperId 与请求不一致。'),
-        } if imported_only or strict and ctx.task['kind'] == 'inspect' else {}
+        } if imported_only or 'filterLevel' in filters or strict and ctx.task['kind'] == 'inspect' else {}
         # Collect the entire batch graph BEFORE pagination, so cross-paper duplicates
         # never inflate the measured benefit of later supplemental requests.
         batch = self.client.graphs([p for p in papers if p.paper_id not in unavailable], True, ctx,
@@ -950,13 +1047,20 @@ class Service:
         stats = {**copy.deepcopy(ctx.task.get('stats', {})), 'papers':len(selected),
                  'edges':len(internal_edges(selected)), 'warnings':len(ctx.task['warnings']),
                  'excludedAfterRefresh':len(inputs['papers'])-len(selected)}
-        frozen = self.store.finalize_export(ctx.task['id'], {
+        snapshot = {
             'formatVersion':1, 'taskId':ctx.task['id'], 'workspaceId':workspace_id,
             'createdAt':inputs['createdAt'], 'finalizedAt':time.time(), 'params':inputs['params'],
             'inputPapers':inputs['papers'], 'papers':[{**p.to_dict(), 'relevance':p.export_relevance(filters)} for p in selected],
             'pdfDownloads':pdf_downloads,
             'decisions':decisions, 'warnings':copy.deepcopy(ctx.task['warnings']),
-            'stats':stats})
+            'stats':stats}
+        if ctx.task['kind'] == 'export':
+            # Direct API exports only know their final membership after graph checks.
+            report = self._matching_extraction(workspace_id, inputs['params'], snapshot['papers'], ctx.task['created'])
+            if report is not None:
+                snapshot['extraction'] = report
+                ctx.task['extractionId'] = report['taskId']
+        frozen = self.store.finalize_export(ctx.task['id'], snapshot)
         self._finish_inspection(ctx, frozen) if ctx.task['kind'] == 'inspect' else self._package_export(ctx, frozen)
 
     def _finish_inspection(self, ctx, frozen):
@@ -982,6 +1086,8 @@ class Service:
         ctx.check()
         inputs = self.store.export_snapshot(ctx.task['id'])
         snapshot = {key:copy.deepcopy(value) for key,value in source.items() if key != 'sha256'}
+        if 'extraction' in inputs:
+            snapshot['extraction'] = inputs['extraction']
         snapshot.update(taskId=ctx.task['id'], createdAt=inputs['createdAt'], finalizedAt=time.time(),
                         params=ctx.task['params'], inspectionId=ctx.task['params']['inspectionId'],
                         inspectionSha256=source['sha256'], pdfDownloads=pdf_downloads,
@@ -996,6 +1102,7 @@ class Service:
         papers = [Paper.from_dict(p) for p in snapshot['papers']]
         return {'taskId':task_id, 'workspaceId':snapshot['workspaceId'], 'sha256':snapshot['sha256'],
                 'finalizedAt':snapshot['finalizedAt'], 'params':snapshot['params'],
+                'selectionKey':selection_key(snapshot['params'], papers),
                 'papers':[{**{key:p.get(key) for key in fields}, 'pdfCandidates':p.pdf_candidates} for p in papers],
                 'edges':[{'source':a, 'target':b} for a,b in sorted(internal_edges(papers))],
                 'stats':snapshot['stats'], 'warnings':snapshot['warnings']}
@@ -1012,7 +1119,7 @@ class Service:
         return snapshot
 
     @staticmethod
-    def _extraction_params(params, inspection, instruction_file=None):
+    def _extraction_params(params, instruction_file=None):
         model = params.get('model', codex_agent.DEFAULT_MODEL)
         effort = params.get('effort', codex_agent.DEFAULT_EFFORT)
         concurrency = params.get('concurrency', codex_agent.DEFAULT_CONCURRENCY)
@@ -1033,8 +1140,7 @@ class Service:
             raise ValueError('请选择有效的思考强度。')
         if type(concurrency) is not int or not 1 <= concurrency <= 16:
             raise ValueError('并行数量必须是 1–16 的整数。')
-        return {'inspectionId':inspection['taskId'], 'inspectionSha256':inspection['sha256'],
-                **description, 'model':model.strip(), 'effort':effort, 'concurrency':concurrency}
+        return {**description, 'model':model.strip(), 'effort':effort, 'concurrency':concurrency}
 
     def _run_extract(self, ctx):
         task = ctx.task
@@ -1107,7 +1213,22 @@ class Service:
         return (f'已抽取 {stats["extracted"]}/{stats["papers"]} 篇 · 无 PDF 候选 {stats["skipped"]} 篇'
                 f' · 失败 {stats["failed"]} 篇。')
 
+    def _matching_extraction(self, workspace_id, params, papers, cutoff=None):
+        key = selection_key(params, papers)
+        if not key:
+            return None
+        def finished(task):
+            return task['progress'].get('finished', task['created'])
+        matches = (task for task in self.task_list(workspace_id)
+                   if task['kind'] == 'extract' and task['status'] == 'completed'
+                   and task.get('selectionKey') == key and (cutoff is None or finished(task) <= cutoff))
+        latest = max(matches, key=finished, default=None)
+        return self.extraction_result(latest['id']) if latest else None
+
     def _extraction_task_view(self, task):
+        if task['kind'] == 'extract' and task['status'] == 'completed' and 'selectionKey' not in task:
+            # Already completed v3 reviews predate the compact comparison key.
+            task['selectionKey'] = selection_key(task['params'].get('selection', {}), self.store.export_papers(task['id']))
         if (task['kind'] != 'extract' or task['status'] not in ('completed', 'partial')
                 or task.get('extractionResultVersion') == 2):
             return task
@@ -1150,6 +1271,8 @@ class Service:
         rows = []
         for paper in papers:
             row = {'paperId':paper.paper_id, 'title':paper.title, 'label':paper.label}
+            if task['params'].get('selection', {}).get('filterLevel') == 'ai':
+                row['relevance'] = paper.stored_relevance
             pdf = downloads.get(paper.paper_id)
             if pdf is None:
                 row.update(status='noPdf')
@@ -1175,18 +1298,27 @@ class Service:
         # Keep a clear response for older clients without allowing score bypasses.
         raise ValueError('筛选通过与否由导出时的 relevance threshold 决定，请调整导出阈值。')
 
+    def _activate_filter(self, task, results):
+        """Display only this run's assessments, including completed papers on resume."""
+        workspace_id = task['workspaceId']
+        include_imported = task['params']['prefilter'].get('includeImported', True)
+        assessments = {r['paper'].paper_id:r['assessment'] for r in results}
+        papers = self.store.get_papers(workspace_id, task['params']['paperIds'])
+        updated = []
+        for pid, paper in papers.items():
+            if include_imported or not paper.imported:
+                paper.set_assessment(assessments.get(pid))
+                updated.append(paper)
+        self.store.save_papers(workspace_id, updated)
+        self.store.mutate_workspace(workspace_id, lambda w:w.update(activeFilter=task['id']))
+
     def restore_filter(self, task_id):
-        task = self.store.get_task(task_id)
-        if task['kind'] != 'filter' or task['status'] in ('running', 'cancelling'):
-            raise ValueError('请选择已经结束的筛选历史。')
         with self.lock:
+            task = self.store.get_task(task_id)
+            if task['kind'] != 'filter' or task['status'] in ('running', 'cancelling'):
+                raise ValueError('请选择已经结束的筛选历史。')
             self._idle(task['workspaceId'])
-            for result in task['results']:
-                paper = self.store.get_paper(task['workspaceId'], result['paper'].paper_id)
-                if paper and (not paper.imported or task.get('params', {}).get('prefilter', {}).get('includeImported', False)):
-                    paper.set_assessment(result['assessment'])
-                    self.store.save_papers(task['workspaceId'], [paper])
-            self.store.mutate_workspace(task['workspaceId'], lambda w:w.update(activeFilter=task_id))
+            self._activate_filter(task, task['results'])
         return self.store.get_workspace(task['workspaceId'])
 
     def delete_history(self, task_id):

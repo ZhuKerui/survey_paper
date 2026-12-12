@@ -99,7 +99,8 @@ class ExportFiles:
         self.directory.mkdir(parents=True, exist_ok=True)
         target = self.path(ctx.task['id'])
         temporary = target.with_suffix('.part')
-        _, edges = export_bundle(selected, frozen['params'], pdf_files, output=temporary)
+        report = frozen.get('extraction')
+        _, edges = export_bundle(selected, frozen['params'], pdf_files, output=temporary, extraction=report)
         ctx.check()
         temporary.replace(target)
         ctx.task['stats'].update(papers=len(selected), edges=edges, warnings=len(ctx.task['warnings']),
@@ -108,7 +109,8 @@ class ExportFiles:
         extra = f'冻结范围中，{len(frozen["inputPapers"])-len(selected)} 篇未入选。' if len(selected) < len(frozen['inputPapers']) else ''
         failed = frozen['stats'].get('pdf', {}).get('failed', 0)
         pdf_message = f'已下载 {len(pdf_files)} 份 PDF' + (f'，{failed} 篇下载失败，详见数据缺失说明' if failed else '')
-        ctx.status(f'已准备 {len(selected)} 篇论文、{edges} 条引用关系，{pdf_message}，已保存导出快照。'+extra)
+        review = '已附系统文献回顾汇总 JSON。' if report else ''
+        ctx.status(f'已准备 {len(selected)} 篇论文、{edges} 条引用关系，{pdf_message}，已保存导出快照。'+review+extra)
 
     def pdf_dir(self, task_id):
         return self.path(task_id).with_suffix('.papers')

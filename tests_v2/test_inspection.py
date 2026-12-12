@@ -99,6 +99,55 @@ class InspectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '论文范围'):
             self.h.run('inspect', {'paperScope':'all'})
 
+    def test_saved_discovery_scope_controls_ai_and_screened_inspection(self):
+        self.h.http.records[A]['references'].append({'paperId':C})
+        self.h.http.records[B]['citations'].append({'paperId':C})
+        self.h.http.judgment_votes.update({'Paper C':[True], 'Paper D':[True]})
+        self.h.import_ids(A, B)
+        self.h.run('discover')
+        self.h.service.save_prefilter(self.h.id, {'screeningScope':'expanded'})
+        self.assertCountEqual(self.h.filter()['params']['paperIds'], [A,B,C,D])
+        self.assertEqual(self.h.get()['papers'][C].relevance, 1)
+
+        settings = {'sourceId':B, 'direction':'references', 'groups':[{}, {'minCitations':100}]}
+        self.h.http.calls.clear()
+        saved = self.h.service.save_prefilter(self.h.id, settings)['prefilter']
+        for invalid in ({'sourceId':C}, {'sourceId':None}, {'direction':'backlinks'},
+                        {'groups':[{'sourceId':A}]}, {'groups':[{'direction':'citations'}]}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.h.service.save_prefilter(self.h.id, invalid)
+        self.assertEqual(self.h.get()['prefilter'], saved)
+        self.assertEqual(self.h.http.calls, [])
+
+        # C was found from B and via references, but on different discovery records.
+        for refresh in (False, True):
+            task, graph = self.inspect(paperScope='screened', sourceId=A,
+                                       direction='all', refreshMetadata=refresh)
+            self.assertEqual(task['params']['sourceId'], B)
+            self.assertEqual(task['params']['direction'], 'references')
+            self.assertCountEqual([p['paperId'] for p in graph['papers']], [A,B,D])
+        exported = self.h.run('export', {'sourceId':A, 'direction':'all'})
+        self.assertEqual(exported['status'], 'completed', exported['error'])
+        self.assertCountEqual(exported['params']['paperIds'], [A,B,D])
+
+        def cancel(call):
+            if call['path'] == '/v1/chat/completions':
+                self.h.service.cancel(self.h.service.active[self.h.id]['task']['id'])
+        self.h.http.hook = cancel
+        task = self.h.filter(sourceId=A, direction='all')
+        self.assertEqual(task['status'], 'cancelled')
+        self.assertCountEqual(task['params']['paperIds'], [A,B,D])
+        self.assertEqual(task['params']['prefilter'], saved)
+        self.h.http.hook = None
+        current = self.h.service.save_prefilter(self.h.id, {'sourceId':A, 'direction':'citations'})['prefilter']
+        self.assertEqual(current['groups'], saved['groups'])
+        self.h.service = Service(self.h.store, self.h.client, self.h.root/'exports')
+        self.assertEqual(self.h.get()['prefilter'], current)
+        resumed = self.h.service.resume(task['id'], background=False)
+        self.assertEqual(resumed['status'], 'completed', resumed['error'])
+        self.assertCountEqual(resumed['params']['paperIds'], [A,B,D])
+        self.assertEqual(resumed['params']['prefilter'], saved)
+
     def test_imported_scope_keeps_papers_when_the_graph_batch_lacks_valid_records(self):
         self.h.import_ids(A, B, D)
         self.h.run('discover')

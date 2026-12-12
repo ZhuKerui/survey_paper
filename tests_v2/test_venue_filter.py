@@ -127,7 +127,7 @@ class VenueFilterTests(unittest.TestCase):
 
     def test_cancelled_ai_keeps_frozen_venues_and_does_not_add_new_matches(self):
         self.prepare()
-        saved = self.h.service.save_prefilter(self.h.id,{'groups':[{'venues':['ICLR','NeurIPS']}]})['prefilter']
+        saved = self.h.service.save_prefilter(self.h.id,{'screeningScope':'expanded','groups':[{'venues':['ICLR','NeurIPS']}]})['prefilter']
         def cancel(call):
             if call['path']=='/v1/chat/completions':
                 self.h.service.cancel(self.h.service.active[self.h.id]['task']['id'])

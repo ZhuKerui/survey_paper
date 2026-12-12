@@ -48,7 +48,7 @@ class ImportAuthorTests(unittest.TestCase):
         self.assertEqual(len(paper.authors), 3)
         self.assertIsNone(paper.references)
         self.assertIsNone(paper.citations)
-        self.assertEqual(paper.relevance, 1)
+        self.assertIsNone(paper.relevance)
         self.assertFalse(self.h.http.judgments)
 
     def test_shared_authors_duplicate_rows_and_single_author_are_queried_once(self):

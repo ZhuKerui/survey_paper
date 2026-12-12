@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paper Atlas v2: import, discover, screen, inspect, export and extract papers."""
+"""Paper Atlas v3: import, discover, screen, inspect, export and extract papers."""
 import argparse
 from email import policy
 from email.parser import BytesParser
@@ -62,7 +62,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(os.fstat(source.fileno()).st_size))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('Content-Disposition', 'attachment; filename="paper-atlas-v2.zip"')
+            self.send_header('Content-Disposition', 'attachment; filename="paper-atlas-v3.zip"')
             try:
                 self.end_headers()
                 shutil.copyfileobj(source, self.wfile, length=64 * 1024)
@@ -91,7 +91,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send({'openai':bool(os.getenv('OPENAI_API_KEY', '').strip()),
                                   'semanticScholar':bool(os.getenv('SEMANTIC_SCHOLAR_API_KEY', '').strip()),
                                   'semanticScholarInterval':self.service.client.limiter.get_interval(),
-                                  'defaultModel':'gpt-6-luna', 'version':2})
+                                  'defaultModel':'gpt-6-luna', 'version':3})
             if parsed.path == '/api/models':
                 result = self.service.client.openai('/models')
                 return self.send({'models':sorted(m['id'] for m in result.get('data', []) if m['id'].startswith(('gpt-', 'chatgpt-', 'o1', 'o3', 'o4')))})
@@ -103,6 +103,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(self.service.task_list(query.get('workspaceId', ''), query.get('kind') == 'filter'))
             if len(parts) == 3 and parts[:2] == ['api', 'tasks']:
                 return self.send(self.service.task_details(parts[2]))
+            if len(parts) == 3 and parts[:2] == ['api', 'filter-scores']:
+                return self.send(self.service.filter_scores(parts[2], query.get('workspaceId', '')))
             if len(parts) == 3 and parts[:2] == ['api', 'history']:
                 return self.send(self.service.task_details(parts[2], include_results=True))
             if len(parts) == 3 and parts[:2] == ['api', 'inspections']:
@@ -194,7 +196,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def create_server(port=8766, db_path=None, client_factory=None, agent=None):
-    store = Store(db_path or ROOT / 'data' / 'dashboard_v2.sqlite3')
+    store = Store(db_path or ROOT / 'data' / 'dashboard_v3.sqlite3')
     client = client_factory(store) if client_factory else APIClient(store)
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     server.service = Service(store, client, agent=agent)
@@ -205,10 +207,10 @@ def create_server(port=8766, db_path=None, client_factory=None, agent=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=8766)
-    parser.add_argument('--db', type=Path, help='独立 v2 数据库路径，默认 data/dashboard_v2.sqlite3')
+    parser.add_argument('--db', type=Path, help='独立 v3 数据库路径，默认 data/dashboard_v3.sqlite3')
     args = parser.parse_args()
     server = create_server(args.port, args.db)
-    print(f'Paper Atlas v2: http://127.0.0.1:{server.server_port}/', flush=True)
+    print(f'Paper Atlas v3: http://127.0.0.1:{server.server_port}/', flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

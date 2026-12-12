@@ -1,4 +1,4 @@
-"""Paper Atlas v2 workspace, paper, task, and checkpoint persistence."""
+"""Paper Atlas v3 workspace, paper, task, and checkpoint persistence."""
 from contextlib import contextmanager
 import hashlib
 import json
@@ -136,7 +136,7 @@ class Store:
             self.save_papers(workspace_id, [paper])
             return result
 
-    def create_task(self, task, export_papers=None, *, instruction_content=None):
+    def create_task(self, task, export_papers=None, *, instruction_content=None, extraction=None):
         with self.connection() as connection:
             connection.execute('INSERT INTO tasks(id,created,value) VALUES (?,?,?)',
                                (task['id'], task['created'], json.dumps(task, ensure_ascii=False)))
@@ -146,6 +146,8 @@ class Store:
                 snapshot = {'formatVersion':1, 'taskId':task['id'], 'workspaceId':task['workspaceId'],
                             'createdAt':task['created'], 'params':task['params'],
                             'papers':[dict(p) for p in export_papers]}
+                if extraction is not None:
+                    snapshot['extraction'] = extraction
                 connection.execute('INSERT INTO export_snapshots(task_id,input) VALUES (?,?)',
                                    (task['id'], json.dumps(snapshot, ensure_ascii=False)))
                 connection.executemany('INSERT INTO export_papers(task_id,paper_id,ordinal,value) VALUES (?,?,?,?)',

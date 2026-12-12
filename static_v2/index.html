@@ -1,49 +1,50 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Paper Atlas v2 · 文献工作台</title><script src="/theme.js"></script><link rel="stylesheet" href="/style.css"><script defer src="/graph.js"></script><script defer src="/app.js"></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Paper Atlas v3 · 文献工作台</title><script src="/theme.js"></script><link rel="stylesheet" href="/style.css"><script defer src="/graph.js"></script><script defer src="/app.js"></script></head>
 <body>
 <main id="top">
-  <header><a class="brand" href="#import-module">◈ Paper Atlas <span>v2</span></a><div class="header-actions"><div id="config" class="config">正在读取配置…</div><label class="theme-switch"><input id="theme-toggle" type="checkbox" role="switch" aria-label="深色主题"><span class="theme-switch-track" aria-hidden="true"></span><span>深色主题</span></label></div></header>
-  <section class="intro"><div><h1>从论文出发，连接你的研究。</h1><p>导入论文后即可补全引用图，再导出 ZIP 或进行系统文献回顾。需要扩大论文范围时，可以搜索引用并筛选。</p></div><div class="workspace-controls"><label>工作区<select id="workspace-select" aria-label="工作区"></select></label><label>新工作区<input id="workspace-name" placeholder="例如：Web Agent 记忆" maxlength="255"></label><button id="new-workspace" class="secondary">创建工作区</button><button id="delete-workspace" type="button" class="secondary danger" title="删除当前工作区；运行中请先取消任务并等待结束" disabled>删除当前工作区</button></div></section>
+  <header><a class="brand" href="#import-module">◈ Paper Atlas <span>v3</span></a><div class="header-actions"><div id="config" class="config">正在读取配置…</div><label class="theme-switch"><input id="theme-toggle" type="checkbox" role="switch" aria-label="深色主题"><span class="theme-switch-track" aria-hidden="true"></span><span>深色主题</span></label></div></header>
+  <section class="intro"><div><h1>从论文出发，连接你的研究。</h1><p>导入论文后，可沿引用关系扩充文献库，再按需筛选、查验引用图、导出或进行系统文献回顾。</p></div><div class="workspace-controls"><label>工作区<select id="workspace-select" aria-label="工作区"></select></label><label>新工作区<input id="workspace-name" placeholder="例如：Web Agent 记忆" maxlength="255"></label><button id="new-workspace" class="secondary">创建工作区</button><button id="delete-workspace" type="button" class="secondary danger" title="删除当前工作区；运行中请先取消任务并等待结束" disabled>删除当前工作区</button></div></section>
   <div id="notice" class="notice" role="status" aria-live="polite"></div>
-  <div class="summary"><div><strong id="imported-count">0</strong><span>用户导入</span></div><div><strong id="discovered-count">0</strong><span>引用发现的新论文</span></div><div><strong id="scored-count">0</strong><span id="scored-scope-label">AI 已评分的新论文</span></div></div>
+  <div class="summary"><div><strong id="imported-count">0</strong><span>用户导入</span></div><div><strong id="discovered-count">0</strong><span>引用发现的新论文</span></div><div><strong id="scored-count">0</strong><span id="scored-scope-label">AI 已评分的论文</span></div></div>
   <details class="settings"><summary>查询设置</summary><div class="settings-row"><form id="settings-form"><label>请求后等待（秒）<input id="s2-interval" type="number" min="1" step="any" value="1.1" required></label><button id="save-settings" class="secondary">保存</button></form></div><small>每次 Semantic Scholar 请求结束后等待，默认 1.1 秒。所有 Semantic Scholar 查询均直接请求 API。</small><div id="settings-status" role="status"></div></details>
 
   <div id="module-workspace">
   <div id="module-tabs" class="module-tabs" role="tablist" aria-label="文献工作流程">
-    <button id="import-tab" type="button" role="tab" data-module="import" aria-controls="import-module" aria-selected="true" tabindex="0"><span>导入论文</span><small id="import-tab-status">0 篇导入</small></button>
-    <button id="expand-tab" type="button" role="tab" data-module="expand" aria-controls="expand-module" aria-selected="false" tabindex="-1"><span>扩充论文范围（可选）</span><small id="expand-tab-status">0 篇发现</small></button>
-    <button id="export-tab" type="button" role="tab" data-module="export" aria-controls="export-module" aria-selected="false" tabindex="-1"><span>引用图与导出</span><small id="export-tab-status">尚未补全引用图</small></button>
-    <button id="extract-tab" type="button" role="tab" data-module="extract" aria-controls="extract-module" aria-selected="false" tabindex="-1"><span>系统文献回顾</span><small id="extract-tab-status">尚未抽取</small></button>
+    <button id="import-tab" type="button" role="tab" data-module="import" aria-controls="import-module" aria-selected="true" tabindex="0"><span>导入与扩充</span><small id="import-tab-status">0 篇导入</small></button>
+    <button id="expand-tab" type="button" role="tab" data-module="expand" aria-controls="expand-module" aria-selected="false" tabindex="-1"><span>筛选（可选）</span><small id="expand-tab-status">0 篇保留</small></button>
+    <button id="export-tab" type="button" role="tab" data-module="export" aria-controls="export-module" aria-selected="false" tabindex="-1"><span>系统文献回顾与导出</span><small id="export-tab-status">尚未补全引用图</small></button>
   </div>
 
   <section id="import-module" class="module" role="tabpanel" aria-labelledby="import-tab" tabindex="0">
-    <div class="module-heading"><div><h2>导入论文</h2><p>只需论文标题。已有 paperId 时优先按 ID 补齐；数据源未提供的字段会明确标注。</p></div></div>
-    <div class="module-controls"><h3 class="area-heading">添加论文</h3><div class="import-grid"><form id="single-form"><label>论文标题<input id="paper-title" placeholder="例如：Attention Is All You Need" maxlength="2000" required></label><details><summary>已有论文信息（可选）</summary><div class="optional-fields"><label>简称<input id="paper-label"></label><label>paperId<input id="paper-id" placeholder="Semantic Scholar ID / DOI:… / ARXIV:…"></label><label>论文链接<input id="paper-url" type="url"></label><label>发表来源（venue）<input id="paper-venue" placeholder="会议或期刊名称"></label><label>被引量<input id="paper-citation" type="number" min="0" step="1"></label><label>发表 / 修订日期<input id="paper-date" type="date"></label><label class="wide">摘要<textarea id="paper-abstract" rows="3"></textarea></label></div></details><button id="import-single">导入这篇论文 ↗</button></form>
-      <form id="csv-form" class="csv-box"><h3>批量导入 CSV</h3><p>兼容本工具导出的 papers.csv，也支持只有标题列的清单。</p><label>选择论文清单<input id="csv-file" type="file" accept=".csv,text/csv,.tsv,text/tab-separated-values" required></label><small>最多 1000 行、5 MB；支持 UTF-8、UTF-16、GB18030。其它列均可省略；是否参与预筛选和 AI 由全局“包括导入 paper”控制，CSV 中的 relevance 不作为 AI 评分导入。</small><button id="import-csv" class="secondary">导入 CSV ↗</button></form></div>
-    </div>
-    <div class="module-results"><div class="section-heading"><h3 class="area-heading">导入进度与结果</h3><button id="refresh-imported" type="button" class="secondary" disabled>更新论文数据</button></div>
-      <div id="import-task" class="task" hidden></div><div id="refresh-task" class="task" hidden></div><div id="pending-imports"></div>
-      <div id="import-list">
-        <div id="import-table-container" hidden>
-          <p id="import-table-summary" class="import-summary"></p>
-          <p id="import-table-help" class="meta">表格可横向滚动查看全部字段，点击“查看摘要”或“全部作者”展开详情。“查看 PDF”在新标签页打开，注明来源；可展开其他 PDF。推导候选尚未验证可达性。作者累计被引次数与论文被引量分开显示；未知数据保留为空缺。</p>
-          <div class="import-table-wrap" role="region" aria-label="已导入论文信息" aria-describedby="import-table-help" tabindex="0">
-            <table class="import-table">
-              <caption>已导入论文信息</caption>
-              <colgroup><col class="col-number"><col class="col-title"><col class="col-venue"><col class="col-id"><col class="col-abstract"><col class="col-pdf"><col class="col-citations"><col class="col-date"><col class="col-author"><col class="col-author"><col class="col-missing"><col class="col-actions"></colgroup>
-              <thead><tr><th scope="col">序号</th><th scope="col">论文标题 / 简称</th><th scope="col">Venue（会议 / 期刊）</th><th scope="col">paperId</th><th scope="col">摘要</th><th scope="col">PDF / 来源</th><th scope="col">论文被引量</th><th scope="col">发表 / 修订日期</th><th scope="col">首位作者</th><th scope="col">末位作者</th><th scope="col">数据完整性</th><th scope="col">操作</th></tr></thead>
-              <tbody id="import-table-body"></tbody>
-            </table>
+    <div class="module-heading"><h2>导入与扩充</h2><p>先导入论文，再按需搜索参考文献和引用本文的论文。重复的 paperId 只保留一份。</p></div>
+    <details id="add-module" class="expansion-step" open>
+      <summary id="add-toggle"><span class="expansion-summary"><strong>导入论文</strong><small id="add-summary-status">0 篇导入</small></span></summary>
+      <div class="expansion-body">
+        <p class="meta expansion-description">只需论文标题。已有 paperId 时优先按 ID 补齐，数据源未提供的字段会明确标注。</p>
+        <div class="module-controls"><h3 class="area-heading">添加论文</h3><div class="import-grid"><form id="single-form"><label>论文标题<input id="paper-title" placeholder="例如：Attention Is All You Need" maxlength="2000" required></label><details><summary>已有论文信息（可选）</summary><div class="optional-fields"><label>简称<input id="paper-label"></label><label>paperId<input id="paper-id" placeholder="Semantic Scholar ID / DOI:… / ARXIV:…"></label><label>论文链接<input id="paper-url" type="url"></label><label>发表来源（venue）<input id="paper-venue" placeholder="会议或期刊名称"></label><label>被引量<input id="paper-citation" type="number" min="0" step="1"></label><label>发表 / 修订日期<input id="paper-date" type="date"></label><label class="wide">摘要<textarea id="paper-abstract" rows="3"></textarea></label></div></details><button id="import-single">导入这篇论文 ↗</button></form>
+          <form id="csv-form" class="csv-box"><h3>批量导入 CSV</h3><p>兼容本工具导出的 papers.csv，也支持只有标题列的清单。</p><label>选择论文清单<input id="csv-file" type="file" accept=".csv,text/csv,.tsv,text/tab-separated-values" required></label><small>最多 1000 行、5 MB；支持 UTF-8、UTF-16、GB18030。其它列均可省略。CSV 中的 relevance 不作为 AI 评分导入。</small><button id="import-csv" class="secondary">导入 CSV ↗</button></form></div>
+        </div>
+        <div class="module-results"><div class="section-heading"><h3 class="area-heading">导入进度与结果</h3><button id="refresh-imported" type="button" class="secondary" disabled>更新论文数据</button></div>
+          <div id="import-task" class="task" hidden></div><div id="refresh-task" class="task" hidden></div><div id="pending-imports"></div>
+          <div id="import-list">
+            <div id="import-table-container" hidden>
+              <p id="import-table-summary" class="import-summary"></p>
+              <p id="import-table-help" class="meta">表格可横向滚动查看全部字段，点击“查看摘要”或“全部作者”展开详情。“查看 PDF”在新标签页打开，注明来源；可展开其他 PDF。推导候选尚未验证可达性。作者累计被引次数与论文被引量分开显示；未知数据保留为空缺。</p>
+              <div class="import-table-wrap" role="region" aria-label="已导入论文信息" aria-describedby="import-table-help" tabindex="0">
+                <table class="import-table">
+                  <caption>已导入论文信息</caption>
+                  <colgroup><col class="col-number"><col class="col-title"><col class="col-venue"><col class="col-id"><col class="col-abstract"><col class="col-pdf"><col class="col-citations"><col class="col-date"><col class="col-author"><col class="col-author"><col class="col-missing"><col class="col-actions"></colgroup>
+                  <thead><tr><th scope="col">序号</th><th scope="col">论文标题 / 简称</th><th scope="col">Venue（会议 / 期刊）</th><th scope="col">paperId</th><th scope="col">摘要</th><th scope="col">PDF / 来源</th><th scope="col">论文被引量</th><th scope="col">发表 / 修订日期</th><th scope="col">首位作者</th><th scope="col">末位作者</th><th scope="col">数据完整性</th><th scope="col">操作</th></tr></thead>
+                  <tbody id="import-table-body"></tbody>
+                </table>
+              </div>
+            </div>
+            <div id="import-empty" class="meta">还没有导入论文。</div>
           </div>
         </div>
-        <div id="import-empty" class="meta">还没有导入论文。</div>
       </div>
-    </div>
-  </section>
-
-  <section id="expand-module" class="module" role="tabpanel" aria-labelledby="expand-tab" tabindex="0" hidden>
-    <div class="module-heading"><h2>扩充论文范围（可选）</h2><p>沿导入论文的引用发现候选，再按元数据和相关性筛选。</p></div>
+    </details>
     <details id="discover-module" class="expansion-step">
       <summary id="discover-toggle"><span class="expansion-summary"><strong>搜索引用</strong><small id="discover-summary-status">0 篇发现</small></span></summary>
       <div class="expansion-body">
@@ -69,20 +70,34 @@
       </div>
     </details>
 
+  </section>
+
+  <section id="expand-module" class="module" role="tabpanel" aria-labelledby="expand-tab" tabindex="0" hidden>
+    <div class="module-heading"><h2>筛选（可选）</h2><p>先选择待筛选范围。可只应用规则，也可以让 AI 给通过规则的论文评分。</p></div>
+    <div class="screening-range">
+      <label>待筛选范围<select id="screening-scope" aria-describedby="scope-status"><option value="imported">仅导入论文</option><option value="expanded">导入论文 + 引用发现论文（去重）</option></select></label>
+      <p id="scope-status" class="meta" role="status" aria-live="polite"></p>
+    </div>
     <details id="prefilter-module" class="expansion-step">
-      <summary id="prefilter-toggle"><span class="expansion-summary"><strong>预筛选</strong><small id="prefilter-summary-status">0 篇保留</small></span></summary>
+      <summary id="prefilter-toggle"><span class="expansion-summary"><strong>预筛选 · 规则</strong><small id="prefilter-summary-status">0 篇保留</small></span></summary>
       <div class="expansion-body">
-        <p class="meta expansion-description">先按 venue、引用量、作者积累、日期、摘要和 PDF 是否提供收窄论文范围，减少后续 AI 请求。</p>
-        <section class="global-filter-scope" aria-label="全局筛选范围"><label class="export-option"><input id="include-imported" type="checkbox" aria-describedby="scope-status">包括导入 paper</label><p id="scope-status" class="meta" role="status" aria-live="polite">仅筛选新发现论文；导入论文直接加入最终导出。更改后自动保存到当前工作区。</p></section>
+        <p class="meta expansion-description">先按发现来源、引用方向和论文信息收窄范围，减少后续 AI 请求。</p>
         <div class="module-controls"><form id="prefilter-form">
-          <p id="prefilter-logic" class="meta">每组内部的条件以 AND（且）结合；条件组之间以 OR（或）结合，满足任意一组即可保留。不限条件的组会保留全部论文。</p>
+          <fieldset class="global-filter-scope"><legend>宏观筛选</legend>
+            <div class="prefilter-scope-options">
+              <label>新发现论文的来源<select id="prefilter-source" aria-describedby="prefilter-source-help"><option value="">全部导入论文</option></select></label>
+              <label>引用方向<select id="prefilter-direction" aria-describedby="prefilter-source-help"><option value="all">两个引用方向</option><option value="references">仅参考文献</option><option value="citations">仅引用本文</option></select></label>
+            </div>
+            <p id="prefilter-source-help" class="meta">来源和引用方向仅限制新发现论文，点击“应用预筛选条件”后保存。</p>
+          </fieldset>
+          <p id="prefilter-logic" class="meta">全局范围内，组内条件以 AND（且）结合，条件组之间以 OR（或）结合。不限条件的组会保留范围内的全部论文。</p>
           <div class="action-row"><button id="collect-prefilter-venues" type="button" class="secondary">收集 / 更新 venue 选项</button><small id="prefilter-venue-status" role="status" aria-live="polite"></small></div>
           <p class="meta">每组的 venue 可多选，不选表示不限；选择后，仅匹配 venue 与所选项相同的论文，未提供 venue 的论文不满足该条目。收集使用当前已知数据，不受条件组或列表查找影响，也不调用外部 API。</p>
           <div id="prefilter-groups" aria-describedby="prefilter-logic"></div>
           <button id="add-prefilter-group" type="button" class="secondary">＋ 添加条件组（OR）</button>
-          <p><small id="export-filters-help">当前范围内的论文满足任意一个条件组后，才进入 AI 候选范围；导入论文是否参与由全局“包括导入 paper”控制。每组的最少引用量和起止日期留空表示不限；设置最少引用量时，引用量未知的论文不满足该组条件。允许空日期时，空日期论文仍须满足该组其它条件；摘要只有空白字符也视为空；勾选“PDF provided”后，该组保留有原始 PDF 链接、已有 PDF 直链或可从 arXiv、DOI、ACL 信息推导 PDF 候选的论文。预筛选按当前已收集的信息判断，不调用 AI，也不删除被排除的论文。</small></p>
+          <p><small id="export-filters-help">当前范围内的论文满足任意一个条件组后，才进入 AI 候选范围。每组的最少引用量和起止日期留空表示不限；设置最少引用量时，引用量未知的论文不满足该组条件。允许空日期时，空日期论文仍须满足该组其它条件；摘要只有空白字符也视为空；勾选“PDF provided”后，该组保留有原始 PDF 链接、已有 PDF 直链或可从 arXiv、DOI、ACL 信息推导 PDF 候选的论文。预筛选按当前已收集的信息判断，不调用 AI，也不删除被排除的论文。</small></p>
           <p id="last-author-help" class="meta">填写末位作者最少累计引用量后，该组要求累计引用量 ≥ 该值。按 Semantic Scholar 返回的作者顺序取最后一位，累计引用量取该作者名下全部论文的被引总量。搜索引用模块会收集作者指标；作者、authorId 或引用量未知则不满足该组条件，填写 0 也会排除未知值。此指标用于辅助判断团队积累，不能保证论文质量，末位作者也不一定是通讯作者或课题组负责人。</p>
-          <div class="action-row"><button id="apply-prefilter" type="submit">应用预筛选条件</button><button id="reset-prefilter" type="button" class="secondary">重置为不限</button></div>
+          <div class="action-row"><button id="apply-prefilter" type="submit">应用预筛选条件</button><button id="reset-prefilter" type="button" class="secondary">重置为不限</button><button id="inspect-prefilter" type="button" class="secondary">查验预筛选结果</button></div>
           <p id="prefilter-status" class="meta" role="status" aria-live="polite"></p>
         </form></div>
         <div class="module-results"><h3 class="area-heading">预筛选结果</h3><p id="prefilter-summary" class="meta"></p>
@@ -92,7 +107,7 @@
                 <colgroup><col class="col-number"><col class="col-title"><col class="col-prefilter-decision"><col class="col-venue"><col class="col-id"><col class="col-abstract"><col class="col-pdf"><col class="col-citations"><col class="col-date"><col class="col-author"><col class="col-author"><col class="col-missing"><col class="col-actions"></colgroup>
                 <thead><tr><th scope="col">序号</th><th scope="col">论文标题 / 简称</th><th scope="col">预筛选结果 / 排除原因</th><th scope="col">Venue（会议 / 期刊）</th><th scope="col">paperId</th><th scope="col">摘要</th><th scope="col">PDF / 来源</th><th scope="col">论文被引量</th><th scope="col">发表 / 修订日期</th><th scope="col">首位作者</th><th scope="col">末位作者</th><th scope="col">数据完整性</th><th scope="col">操作</th></tr></thead>
             <tbody id="prefilter-table-body"></tbody>
-          </table></div><div id="prefilter-empty" class="empty">搜索引用后，在这里查看预筛选结果。</div><button id="prefilter-more" type="button" class="secondary" hidden>显示更多</button>
+          </table></div><div id="prefilter-empty" class="empty">导入论文后，在这里查看预筛选结果。</div><button id="prefilter-more" type="button" class="secondary" hidden>显示更多</button>
         </div>
       </div>
     </details>
@@ -100,11 +115,11 @@
     <details id="filter-module" class="expansion-step">
       <summary id="filter-toggle"><span class="expansion-summary"><strong>AI 筛选</strong><small id="filter-summary-status">0 篇已评分</small></span></summary>
       <div class="expansion-body">
-        <p class="meta expansion-description" id="filter-description">AI 对通过预筛选的论文记录实际 relevance 分数；导入论文是否参与由全局选项控制。</p>
+        <p class="meta expansion-description" id="filter-description">AI 对通过预筛选的论文评分。查验或回顾时选择本次筛选的标题和 relevance 阈值。</p>
         <div class="action-row"><p id="filter-prefilter-summary" class="meta"></p><button id="filter-edit-prefilter" type="button" class="secondary">前往预筛选</button></div>
         <div class="module-controls"><h3 class="area-heading">设置 AI 筛选</h3><form id="filter-form">
         <div class="research-question-fields">
-          <label>研究问题题目 / 标签（可选）<input id="filter-title" maxlength="200" placeholder="例如：GUI agents 长期记忆综述" aria-describedby="filter-title-help"><small id="filter-title-help">用于识别本次筛选和历史记录，不发送给 AI。</small></label>
+          <label>研究问题题目 / 标签（必填）<input id="filter-title" required pattern=".*\S.*" maxlength="200" placeholder="例如：GUI agents 长期记忆综述" aria-describedby="filter-title-help"><small id="filter-title-help">与本次评分绑定。同名任务按时间和任务 ID 区分，标题不发送给 AI。</small></label>
           <label>一句话概述 Survey 的核心问题（必填）<textarea id="filter-query" rows="2" placeholder="例如：GUI 或 Web agents 如何通过长期记忆提升跨任务的决策表现？" maxlength="20000" required></textarea></label>
           <label>核心准入条件<textarea id="filter-inclusion" rows="3" placeholder="列出论文必须满足的核心条件，可分行填写。例如：研究对象为 GUI 或 Web agents；提出或评估可跨任务保留的记忆机制。" maxlength="20000" aria-describedby="research-question-help"></textarea></label>
           <label>不作为核心纳入条件<textarea id="filter-non-core" rows="3" placeholder="列出不应被当作必备门槛的因素。例如：不要求使用特定模型，不要求开源代码，不以实验规模作为核心门槛。" maxlength="20000" aria-describedby="research-question-help"></textarea></label>
@@ -114,13 +129,12 @@
           <label>模型<input id="model" value="gpt-6-luna" list="models" required><datalist id="models"></datalist></label><button id="refresh-models" type="button" class="secondary">刷新模型</button>
           <label>Thinking effort<select id="effort"><option value="default">模型默认</option><option>none</option><option>minimal</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select></label>
           <label>并行论文数<input id="concurrency" type="number" min="1" max="16" step="1" value="1" required></label><label>每篇判定次数<input id="judgments" type="number" min="1" max="16" step="1" value="1" required></label>
-          <label>新发现论文的来源<select id="filter-source"><option value="">全部导入论文</option></select></label><label>新增论文范围<select id="filter-direction"><option value="all">两个引用方向</option><option value="references">仅参考文献</option><option value="citations">仅引用本文</option></select></label><button id="filter">开始筛选 ↗</button>
+          <button id="filter">开始筛选 ↗</button>
         </div><small>每篇发送一次 Chat Completions 请求，以 n 返回 1–16 个候选判定；relevance = 相关次数 / 有效判定次数（0–1），此处只记录分数。缺失或无效候选不计入分母；全部失败时无分数。并行论文数控制同时请求的论文数量，所有任务合计最多同时 16 个 AI 请求；调用产生 API 费用。</small></form>
         </div>
         <div class="module-results"><div class="section-heading"><h3 class="area-heading">筛选进度与结果</h3><button id="open-history" class="secondary">筛选历史</button></div><div id="filter-task" class="task" hidden></div>
         <div>
-          <label class="threshold-option">relevance threshold（0–1）<input id="relevance-threshold" type="number" min="0" max="1" step="any" value="0" required aria-describedby="threshold-help"></label><p id="threshold-help" class="meta">只保留 relevance &gt; threshold 的论文，等于阈值时不入选。调整阈值后重新补全引用图，无需重新调用 AI。</p>
-          <button id="inspect-screened" type="button" class="secondary">前往查验筛选结果</button>
+          <button id="inspect-screened" type="button" class="secondary">查验 AI 筛选结果</button>
         </div>
         <div class="library-heading"><div id="result-tabs" class="tabs" role="group" aria-label="论文列表"><button data-list="scored" class="selected">已评分 <b id="tab-scored">0</b></button><button data-list="pending">待评分 <b id="tab-pending">0</b></button><button data-list="failed">评分失败 <b id="tab-failed">0</b></button><button data-list="imported">用户导入 <b id="tab-imported">0</b></button></div><input id="title-search" aria-label="在论文中查找标题" placeholder="在当前列表中查找标题…"></div>
         <div id="library-info" class="meta"></div><div id="papers"></div><button id="show-more" class="secondary" hidden>显示更多</button>
@@ -131,53 +145,94 @@
   </section>
 
   <section id="export-module" class="module" role="tabpanel" aria-labelledby="export-tab" tabindex="0" hidden>
-    <div class="module-heading"><div><h2>引用图与导出</h2><p>补全引用图后，可查验固定名单、导出 ZIP，或在系统文献回顾中使用这份名单。</p></div></div>
-    <div class="module-controls"><h3 class="area-heading">设置查验范围</h3><label class="threshold-option">论文范围<select id="inspection-scope" aria-describedby="inspection-scope-help"><option value="imported">仅导入论文</option><option value="screened">使用筛选结果</option></select></label>
-    <p id="inspection-scope-help" class="meta">将当前工作区的导入论文固定为本次查验名单。</p>
-    <div id="inspection-screening" hidden>
-      <div class="action-row"><p id="export-prefilter-summary" class="meta"></p><button id="export-edit-prefilter" type="button" class="secondary">调整预筛选条件</button><button id="export-edit-threshold" type="button" class="secondary">调整 relevance threshold</button></div>
-      <div id="export-filter-status" class="warning" role="status" aria-live="polite"></div>
-    </div>
-    <label class="export-option"><input id="refresh-export-metadata" type="checkbox">补全引用图前刷新论文信息（较慢）</label><small>先刷新所选范围内的论文。使用筛选结果时，刷新后再核对引用量、日期等条件。</small>
-    <label class="export-option"><input id="strict-pagination" type="checkbox">严格分页补全（较慢）</label><small>默认使用批量返回的双向关系，null、总数未知或计数差异会提示可能缺边，不自动逐篇补查。勾选后，对完整性不确定的列表逐篇分页验证；仍可能遇到数据源未提供关系。</small>
-    <div class="action-row export-action"><button id="complete-graph">补全引用图</button><button id="export" class="secondary" disabled>导出 ZIP</button><strong id="export-count">0 篇论文</strong></div><p id="inspection-status" class="meta" role="status" aria-live="polite">先补全引用图，查验后再导出 ZIP。PDF 在导出 ZIP 时下载。</p>
-    <details><summary>ZIP 内容</summary><p class="export-schema"><code>papers.csv</code>：简称、论文标题、paperId、abstract。<br><code>papers_meta.csv</code>：简称、论文标题、论文链接、paperId、citation number、date、relevance。<br><code>papers_download.json</code>：论文对象数组，每项包含简称、论文标题、论文链接、paperId、其他链接；其他链接为“来源名称 → 链接数组”的字典，收集 DOI、arXiv、PubMed、PMC、ACL、DBLP 和开放 PDF 等非 Semantic Scholar 地址；同一来源的多条链接均保留并去重，没有时为 {}。<br><code>citations.csv</code>：source、target，使用 paperId，表示 source 引用 target。<br><code>papers.bib</code> 汇总入选论文中可用的 BibTeX。<br><code>papers/简称.pdf</code>：自动尝试原始及推导 PDF 候选，每篇保存首个成功下载的文件；同名加序号。</p></details></div>
-    <div class="module-results"><h3 class="area-heading">查验与导出进度</h3><p id="export-empty" class="meta">尚无查验任务。选择论文范围后，点击“补全引用图”。</p><div id="inspect-task" class="task" hidden></div><div id="export-task" class="task" hidden></div>
-      <div id="inspection-picker" class="inspection-picker" hidden><label>查看已补全的结果<select id="inspection-select" aria-label="选择查验结果"></select></label><p id="inspection-summary" class="meta"></p></div>
-      <div id="inspection-error" class="warning" role="status"></div><button id="retry-inspection" class="secondary" hidden>重新载入引用图</button>
-      <div id="citation-graph" class="citation-graph" hidden></div>
-      <div class="action-row"><a id="download-export" class="button secondary" hidden>下载上次导出</a><a id="download-snapshot" class="button secondary" hidden target="_blank" rel="noopener noreferrer">查看导出快照 JSON</a></div><p id="last-export-filters" class="meta" hidden></p>
-    </div>
-  </section>
-
-  <section id="extract-module" class="module" role="tabpanel" aria-labelledby="extract-tab" tabindex="0" hidden>
-    <div class="module-heading"><div><h2>系统文献回顾</h2><p>从已查验的论文中下载 PDF，使用 ChatGPT 登录的 Codex 逐篇抽取，汇总为 JSON。</p></div></div>
-    <div class="module-controls">
-      <div class="action-row"><p id="extract-login-status" class="meta" role="status">待检查 Codex 登录状态。</p><button id="extract-check-login" type="button" class="secondary">检查 Codex 登录</button></div>
-      <form id="extract-form" class="extract-form">
-        <label>查验结果<select id="extract-inspection" aria-describedby="extract-inspection-help" required></select></label>
-        <small id="extract-inspection-help">对所选查验结果的固定名单下载 PDF，只抽取成功取得 PDF 的论文。</small>
-        <label>Data extraction 任务说明文件<input id="extract-instruction-file" type="file" accept=".pdf,.md,.txt" required aria-describedby="extract-instructions-help"></label>
-        <small id="extract-instructions-help">支持 PDF、UTF-8 Markdown 和纯文本，最大 20 MiB。含图表的说明请上传 PDF。在文件中写明抽取字段和 JSON 格式。说明文件与论文内容会由 Codex 处理并使用你的账号额度。</small>
-        <div class="export-fields">
-          <label>Codex 模型 ID<input id="extract-model" value="gpt-6.1-terra" maxlength="100" required list="extract-models"><datalist id="extract-models"><option value="gpt-6.1-terra"><option value="gpt-6.2-sol"><option value="gpt-6.2-astra"><option value="gpt-6-luna"></datalist></label>
-          <label>思考强度<select id="extract-effort"><option>none</option><option>minimal</option><option>low</option><option>medium</option><option selected>high</option><option>xhigh</option><option>max</option><option>ultra</option></select></label>
-          <label>并行篇数<input id="extract-concurrency" type="number" min="1" max="16" step="1" value="4" required></label>
+    <div class="module-heading"><h2>系统文献回顾与导出</h2><p>下方三个模块共用同一论文范围。可直接开始回顾，或先补全引用图，按查验名单回顾和导出。</p></div>
+    <fieldset id="paper-selection" class="selection-panel">
+      <legend>全局设置 · 论文范围</legend>
+      <div class="selection-row">
+        <label>筛选程度<select id="filter-level" aria-describedby="selection-help"><option value="none">无筛选</option><option value="prefilter">通过预筛选</option><option value="ai">通过 AI 筛选</option></select></label>
+        <div class="export-checks">
+          <label class="export-option"><input id="include-discovered" type="checkbox">包含搜索引用补充的论文</label>
+          <label class="export-option"><input id="force-include-imported" type="checkbox">强制包含完整导入论文</label>
         </div>
-        <div><button id="extract" type="submit" disabled>开始抽取</button></div>
-      </form>
-    </div>
-    <div class="module-results">
-      <h3 class="area-heading">抽取进度与结果</h3>
-      <p id="extract-empty" class="meta">当前工作区还没有抽取任务。</p>
-      <p id="extract-saved-file" class="meta" hidden></p>
-      <div id="extract-task" class="task" hidden></div>
-      <div class="action-row"><a id="download-extraction" class="button secondary" hidden>下载抽取汇总 JSON</a></div>
-      <details id="extraction-history" hidden><summary>以往的抽取汇总</summary><ul id="extraction-history-list"></ul></details>
-    </div>
+      </div>
+      <p id="selection-help" class="meta"></p>
+      <div id="selection-ai" hidden>
+        <div class="selection-row">
+          <label>AI 筛选标题<select id="filter-task-select" aria-describedby="threshold-help"></select></label>
+          <label>relevance 阈值（0–1）<input id="relevance-threshold" type="number" min="0" max="1" step="any" value="0" required aria-describedby="threshold-help"></label>
+        </div>
+        <p id="threshold-help" class="meta">仅保留所选任务中 relevance 严格大于阈值的论文。调整阈值不会再次调用 AI。</p>
+        <button id="retry-scores" type="button" class="secondary" hidden>重新载入评分</button>
+      </div>
+      <div id="selection-prefilter" class="action-row" hidden><p id="export-prefilter-summary" class="meta"></p><button id="export-edit-prefilter" type="button" class="secondary">调整预筛选条件</button></div>
+      <div id="export-filter-status" class="warning" role="status" aria-live="polite"></div>
+      <strong id="export-count" aria-live="polite">0 篇论文</strong>
+    </fieldset>
+    <details id="inspect-module" class="expansion-step">
+      <summary id="inspect-toggle"><span class="expansion-summary"><strong>引用图查看</strong><small id="inspect-summary-status"></small></span></summary>
+      <div class="expansion-body">
+        <div class="module-controls">
+          <label class="export-option"><input id="refresh-export-metadata" type="checkbox">补全引用图前刷新论文信息（较慢）</label><small>先刷新所选范围内的论文。选择预筛选时，刷新后再核对引用量、日期等条件。</small>
+          <label class="export-option"><input id="strict-pagination" type="checkbox">严格分页补全（较慢）</label><small>默认使用批量返回的双向关系，null、总数未知或计数差异会提示可能缺边，不自动逐篇补查。勾选后，对完整性不确定的列表逐篇分页验证；仍可能遇到数据源未提供关系。</small>
+          <div class="action-row export-action"><button id="complete-graph">补全引用图</button><p id="inspection-status" class="meta" role="status" aria-live="polite"></p></div>
+        </div>
+        <div class="module-results">
+          <h3 class="area-heading">查验进度与结果</h3>
+          <p id="export-empty" class="meta">尚无查验任务。选择论文范围后，点击“补全引用图”。</p>
+          <div id="inspect-task" class="task" hidden></div>
+          <div id="inspection-picker" class="inspection-picker" hidden><label>查看已补全的结果<select id="inspection-select" aria-label="选择查验结果"></select></label><p id="inspection-summary" class="meta"></p></div>
+          <div id="inspection-error" class="warning" role="status"></div><button id="retry-inspection" class="secondary" hidden>重新载入引用图</button>
+          <div id="citation-graph" class="citation-graph" hidden></div>
+        </div>
+      </div>
+    </details>
+    <details id="extract-module" class="expansion-step">
+      <summary id="extract-toggle"><span class="expansion-summary"><strong>系统文献回顾</strong><small id="extract-summary-status"></small></span></summary>
+      <div class="expansion-body">
+        <div class="module-controls">
+          <label id="extract-source">回顾名单<select id="extract-inspection" aria-describedby="extract-inspection-help"></select></label>
+          <p id="extract-inspection-help" class="meta"></p>
+          <div class="action-row"><p id="extract-login-status" class="meta" role="status">待检查 Codex 登录状态。</p><button id="extract-check-login" type="button" class="secondary">检查 Codex 登录</button></div>
+          <form id="extract-form" class="extract-form">
+            <label>Data extraction 任务说明文件<input id="extract-instruction-file" type="file" accept=".pdf,.md,.txt" required aria-describedby="extract-instructions-help"></label>
+            <small id="extract-instructions-help">支持 PDF、UTF-8 Markdown 和纯文本，最大 20 MiB。含图表的说明请上传 PDF。在文件中写明抽取字段和 JSON 格式。说明文件与论文内容会由 Codex 处理并使用你的账号额度。</small>
+            <div class="export-fields">
+              <label>Codex 模型 ID<input id="extract-model" value="gpt-6.1-terra" maxlength="100" required list="extract-models"><datalist id="extract-models"><option value="gpt-6.1-terra"><option value="gpt-6.2-sol"><option value="gpt-6.2-astra"><option value="gpt-6-luna"></datalist></label>
+              <label>思考强度<select id="extract-effort"><option>none</option><option>minimal</option><option>low</option><option>medium</option><option selected>high</option><option>xhigh</option><option>max</option><option>ultra</option></select></label>
+              <label>并行篇数<input id="extract-concurrency" type="number" min="1" max="16" step="1" value="4" required></label>
+            </div>
+            <div><button id="extract" type="submit" disabled>开始抽取</button></div>
+          </form>
+        </div>
+        <div class="module-results">
+          <h3 class="area-heading">抽取进度与结果</h3>
+          <p id="extract-empty" class="meta">当前工作区还没有抽取任务。</p>
+          <p id="extract-saved-file" class="meta" hidden></p>
+          <div id="extract-task" class="task" hidden></div>
+          <div class="action-row"><a id="download-extraction" class="button secondary" hidden>下载抽取汇总 JSON</a></div>
+          <details id="extraction-history" hidden><summary>以往的抽取汇总</summary><ul id="extraction-history-list"></ul></details>
+        </div>
+      </div>
+    </details>
+    <details id="package-module" class="expansion-step">
+      <summary id="package-toggle"><span class="expansion-summary"><strong>导出</strong><small id="package-summary-status"></small></span></summary>
+      <div class="expansion-body">
+        <div class="module-controls">
+          <p id="package-scope" class="expansion-description"></p>
+          <p id="package-review" class="meta" role="status" aria-live="polite"></p>
+          <div class="action-row"><button id="export" disabled>导出 ZIP</button><button id="go-to-graph" class="secondary" type="button">前往引用图查看</button></div>
+          <details><summary>ZIP 内容</summary><p class="export-schema"><code>papers.csv</code>：简称、论文标题、paperId、abstract。<br><code>papers_meta.csv</code>：简称、论文标题、论文链接、paperId、citation number、date、relevance。使用 AI 筛选时附筛选标题和任务 ID。<br><code>papers_download.json</code>：论文对象数组，每项包含简称、论文标题、论文链接、paperId、其他链接；其他链接为“来源名称 → 链接数组”的字典，收集 DOI、arXiv、PubMed、PMC、ACL、DBLP 和开放 PDF 等非 Semantic Scholar 地址；同一来源的多条链接均保留并去重，没有时为 {}。<br><code>citations.csv</code>：source、target，使用 paperId，表示 source 引用 target。<br><code>papers.bib</code> 汇总入选论文中可用的 BibTeX。<br><code>papers/简称.pdf</code>：自动尝试原始及推导 PDF 候选，每篇保存首个成功下载的文件；同名加序号。<br><code>paper-atlas-extraction.json</code>：有匹配的已完成回顾时附上该次 JSON 汇总。</p></details>
+        </div>
+        <div class="module-results">
+          <h3 class="area-heading">导出进度与结果</h3>
+          <div id="export-task" class="task" hidden></div>
+          <div class="action-row"><a id="download-export" class="button secondary" hidden>下载上次导出</a><a id="download-snapshot" class="button secondary" hidden target="_blank" rel="noopener noreferrer">查看导出快照 JSON</a></div><p id="last-export-filters" class="meta" hidden></p>
+        </div>
+      </div>
+    </details>
   </section>
   </div>
-  <footer>Paper Atlas v2 · 数据来自 Semantic Scholar · 论文日期缺失时留空</footer>
+  <footer>Paper Atlas v3 · 数据来自 Semantic Scholar · 论文日期缺失时留空</footer>
 </main>
 <dialog id="metadata-dialog"><form id="metadata-form"><div class="section-heading"><h2>补充论文信息</h2><button id="close-metadata" type="button" class="secondary">关闭</button></div><p id="metadata-paper-id" class="meta"></p><label>简称<input id="edit-label"></label><label>论文标题<input id="edit-title" required></label><label>论文链接<input id="edit-url" type="url"></label><div class="optional-fields"><label>发表来源（venue）<input id="edit-venue" placeholder="会议或期刊名称"></label><label>被引量<input id="edit-citation" type="number" min="0" step="1"></label><label>发表 / 修订日期<input id="edit-date" type="date"></label></div><label>摘要<textarea id="edit-abstract" rows="6"></textarea></label><button id="save-metadata">保存论文信息</button></form></dialog>
 <dialog id="delete-workspace-dialog" aria-labelledby="delete-workspace-heading" aria-describedby="delete-workspace-description">

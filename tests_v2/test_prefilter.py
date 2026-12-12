@@ -20,6 +20,7 @@ class PrefilterTests(unittest.TestCase):
         self.addCleanup(self.environment.stop)
 
     def prepare(self):
+        self.h.service.save_prefilter(self.h.id, {'screeningScope':'expanded'})
         self.h.http.records[A] = record(A, references=[B,C,D,E,F])
         for pid,count,value,abstract,last in (
                 (B,5,'2025-06-01','Good abstract','high'),
@@ -43,12 +44,12 @@ class PrefilterTests(unittest.TestCase):
         task = self.h.filter(paperIds=[A,B,C,D,E,F], prefilter={})
         self.assertEqual(task['status'], 'completed', task['error'])
         self.assertEqual(task['params']['paperIds'], [B])
-        self.assertEqual(task['params']['prefilter'], {**criteria,'requirePdf':False,'venues':[]})
+        self.assertEqual(task['params']['prefilter'], {**criteria,'screeningScope':'expanded','requirePdf':False,'venues':[]})
         self.assertEqual(len(self.h.http.judgments), 1)
         payload = json.loads(self.h.http.judgments[0]['messages'][1]['content'])
         self.assertEqual(payload['title'], self.h.http.records[B]['title'])
         self.assertEqual(self.h.get()['papers'][D].relevance, 1, 'Excluded papers retain their prior scores')
-        self.assertEqual(self.h.get()['papers'][A].relevance, 1)
+        self.assertIsNone(self.h.get()['papers'][A].relevance)
 
     def test_metadata_criteria_do_not_require_an_ai_score_and_include_boundaries(self):
         criteria = prefilter_filters({'minCitations':0,'minLastAuthorCitations':0,
@@ -105,7 +106,7 @@ class PrefilterTests(unittest.TestCase):
         self.h.service.active[self.h.id] = {'cancel':threading.Event()}
         try:
             with self.assertRaises(ValueError):
-                self.h.service.save_prefilter(self.h.id, {'minCitations':5})
+                self.h.service.save_prefilter(self.h.id, {'screeningScope':'expanded','minCitations':5})
         finally:
             self.h.service.active.pop(self.h.id)
         self.assertEqual(self.h.get()['prefilter'], before)
@@ -113,7 +114,7 @@ class PrefilterTests(unittest.TestCase):
 
     def test_source_and_direction_intersect_prefilter_and_empty_scope_makes_no_ai_request(self):
         self.prepare()
-        self.h.service.save_prefilter(self.h.id, {'minCitations':6})
+        self.h.service.save_prefilter(self.h.id, {'includeImported':False,'minCitations':6})
         count = len(self.h.store.list_tasks(self.h.id))
         with self.assertRaises(ValueError):
             self.h.filter(sourceId=A, direction='citations')
@@ -156,7 +157,7 @@ class PrefilterTests(unittest.TestCase):
 
     def test_groups_persist_and_limit_actual_ai_calls_to_the_deduplicated_union(self):
         self.prepare()
-        saved = prefilter_filters({'groups':[
+        saved = prefilter_filters({'screeningScope':'expanded','groups':[
             {'minCitations':5,'minLastAuthorCitations':1000,'dateFrom':'2025-06-01',
              'allowEmptyDate':False,'requireAbstract':True},
             {'minCitations':6,'requireAbstract':True},
@@ -240,7 +241,7 @@ class PrefilterTests(unittest.TestCase):
 
     def test_resumed_ai_task_keeps_its_frozen_groups(self):
         self.prepare()
-        saved = prefilter_filters({'groups':[{'minCitations':6},{'dateTo':'2024-12-31','allowEmptyDate':False}]})
+        saved = prefilter_filters({'screeningScope':'expanded','groups':[{'minCitations':6},{'dateTo':'2024-12-31','allowEmptyDate':False}]})
         self.h.service.save_prefilter(self.h.id,saved)
         def cancel(call):
             if call['path']=='/v1/chat/completions':
@@ -303,7 +304,7 @@ class PrefilterTests(unittest.TestCase):
         for pid,count in ((B,5),(C,1),(D,5)):
             self.h.http.records[pid] = record(pid,citationCount=count)
         self.h.import_ids(A);self.h.run('discover')
-        self.h.service.save_prefilter(self.h.id, {'minCitations':5})
+        self.h.service.save_prefilter(self.h.id, {'screeningScope':'expanded','minCitations':5})
         def cancel(call):
             if call['path']=='/v1/chat/completions':
                 self.h.service.cancel(self.h.service.active[self.h.id]['task']['id'])

@@ -17,6 +17,7 @@ class ResearchQuestionTests(unittest.TestCase):
         self.addCleanup(environment.stop)
         self.h.import_ids(A)
         self.h.run('discover')
+        self.h.service.save_prefilter(self.h.id, {'screeningScope':'expanded'})
         self.question = {'title':'本地标签 UNIQUE_LABEL_不进入模型',
                          'summary':'GUI agents 如何通过长期记忆提升跨任务表现？',
                          'inclusionCriteria':'研究 GUI agents；提出跨任务记忆机制。',
@@ -31,8 +32,8 @@ class ResearchQuestionTests(unittest.TestCase):
         self.assertEqual(task['status'], 'completed', task['error'])
         self.assertEqual(supplied, original)
         self.assertEqual(task['params']['researchQuestion'], self.question)
-        self.assertEqual(task['params']['paperIds'], [B, C])
-        self.assertEqual(len(self.h.http.judgments), 2)
+        self.assertCountEqual(task['params']['paperIds'], [A, B, C])
+        self.assertEqual(len(self.h.http.judgments), 3)
         for payload in self.h.http.judgments:
             context = json.dumps(payload['messages'], ensure_ascii=False)
             for value in (self.question['title'], 'FORGED_QUERY_DO_NOT_SEND', 'UNTRUSTED_EXTRA_FIELD'):
@@ -84,21 +85,20 @@ class ResearchQuestionTests(unittest.TestCase):
         resumed = self.h.service.resume(task['id'], background=False)
         self.assertEqual(resumed['status'], 'completed', resumed['error'])
         self.assertEqual(resumed['params']['researchQuestion'], self.question)
-        self.assertEqual(len(self.h.http.judgments), 2)
+        self.assertEqual(len(self.h.http.judgments), 3)
         for payload in self.h.http.judgments:
             self.assertEqual(json.loads(payload['messages'][1]['content'])['requirement'], task['params']['query'])
 
-    def test_optional_fields_and_legacy_text_remain_usable(self):
-        task = self.h.filter(researchQuestion={'summary':'  核心问题  '})
+    def test_optional_fields_and_required_title(self):
+        task = self.h.filter(researchQuestion={'summary':'  核心问题  ', 'title':' 标题 '})
         self.assertEqual(task['status'], 'completed', task['error'])
-        self.assertEqual(task['params']['researchQuestion'], {'summary':'核心问题', 'title':'',
+        self.assertEqual(task['params']['researchQuestion'], {'summary':'核心问题', 'title':'标题',
             'inclusionCriteria':'', 'nonCoreCriteria':'', 'boundaryPrinciples':''})
         self.assertIn('（未设置）', task['params']['query'])
-        legacy = self.h.filter(query='旧版自由文本\n保留原始要求')
-        self.assertEqual(legacy['params']['query'], '旧版自由文本\n保留原始要求')
-        self.assertNotIn('researchQuestion', legacy['params'])
-        self.assertEqual(json.loads(self.h.http.judgments[-1]['messages'][1]['content'])['requirement'],
-                         legacy['params']['query'])
+        for params in ({'query':'Q'}, {'researchQuestion':{'summary':'Q'}},
+                       {'researchQuestion':{'title':'  ', 'summary':'Q'}}):
+            with self.assertRaisesRegex(ValueError, '题目'):
+                self.h.run('filter', {'model':'M', **params})
 
     def test_invalid_structured_fields_are_rejected_before_task_or_score_changes(self):
         self.h.filter()

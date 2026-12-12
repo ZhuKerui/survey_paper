@@ -48,8 +48,8 @@ class PaperSchemaTests(unittest.TestCase):
         self.assertEqual(rows[0]['citationCount'], 0)
         self.assertEqual(rows[0]['abstract'], '摘要, 多行\n第二行')
         paper = canonical_paper({'paperId':A}, rows[0], imported=True)
-        self.assertEqual(paper['relevance'], 1)
-        self.assertTrue(accepted(paper))
+        self.assertIsNone(paper['relevance'])
+        self.assertFalse(accepted(paper))
         self.assertEqual(paper['label'], 'A')
         self.assertFalse(paper['metadataMissing'])
 

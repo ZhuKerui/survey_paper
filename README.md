@@ -1,4 +1,4 @@
-# Paper Atlas v2 · 文献工作台
+# Paper Atlas v3 · 文献工作台
 
 中文本地文献工作台，支持从论文导入、引用发现和筛选，到交互引用图查验、ZIP 导出及系统文献回顾。
 
@@ -14,19 +14,17 @@ uv run --cache-dir .uv-cache python app_v2.py
 
 ## 功能使用
 
-1. [导入论文](docs/workflow.md#导入论文)，支持标题、标识符和 CSV。
-2. 在[引用图与导出](docs/workflow.md#引用图与导出)选择“仅导入论文”并补全引用图。查验后可导出含论文清单、引用边、BibTeX 及可下载 PDF 的 ZIP。
-3. 在[系统文献回顾](docs/workflow.md#系统文献回顾)选择已完成的查验结果，用 ChatGPT 账号登录的 Codex 从 PDF 逐篇抽取并下载 JSON 汇总。
-
-需要扩充论文范围时，打开[扩充论文范围（可选）](docs/workflow.md#扩充论文范围可选)，依次展开搜索引用、预筛选和 AI 筛选。阈值在 AI 筛选中设置，之后可选择“使用筛选结果”补全引用图。
+1. 在[导入与扩充](docs/workflow.md#导入与扩充)按标题、标识符或 CSV 导入论文。需要扩充时，展开“搜索引用”。
+2. 在[筛选（可选）](docs/filtering.md)选择待筛选范围，按规则预筛选。需要 AI 评分时，填写研究问题题目和核心问题，启动 AI 筛选。
+3. 在[系统文献回顾与导出](docs/workflow.md#系统文献回顾与导出)统一选择范围和筛选程度。“引用图查看”用于补全和查验，“系统文献回顾”可按全局范围或当前图的名单逐篇抽取，“导出”将查验后的论文资料打包成 ZIP。
 
 ## 导出格式
 
-ZIP 包含 `papers.csv`、`papers_meta.csv`、`papers_download.json`、`citations.csv`、`papers.bib`，以及成功下载的 `papers/简称.pdf`。列名、编码、引用方向、BibTeX 和 PDF 下载结果见[导出格式](docs/export-format.md)。
+ZIP 包含 `papers.csv`、`papers_meta.csv`、`papers_download.json`、`citations.csv`、`papers.bib`，以及成功下载的 `papers/简称.pdf`。已有与当前全局设置及论文名单一致的完整回顾时，ZIP 还包含最近完成的一份 `paper-atlas-extraction.json`。列名、编码、引用方向、BibTeX 和 PDF 下载结果见[导出格式](docs/export-format.md)。
 
 ## 数据保存
 
-工作区、任务和快照保存在本地 SQLite，ZIP 与 PDF 按任务保存。默认路径及 `--db` 的影响见[数据保存](docs/getting-started.md#数据保存)。
+v3 默认使用独立的新数据库，保留原 v2 数据文件。工作区、任务和快照保存在本地 SQLite，ZIP 与 PDF 按任务保存。默认路径及 `--db` 的影响见[数据保存](docs/getting-started.md#数据保存)。
 
 ## 文档与开发
 

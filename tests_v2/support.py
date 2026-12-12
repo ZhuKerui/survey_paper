@@ -171,7 +171,7 @@ class Harness:
     def import_ids(self, *ids):
         return self.run('import', {'papers':[{'title':self.http.records[pid]['title'],'paperId':pid} for pid in ids]})
     def filter(self, **extra):
-        return self.run('filter', {'query':'Test query','model':'gpt-6-luna',**extra})
+        return self.run('filter', {'researchQuestion':{'title':'Test label','summary':'Test query'},'model':'gpt-6-luna',**extra})
     def score_imported_for_export(self):
         """Seed completed AI scores for fixtures testing export rather than AI requests."""
         self.service.save_prefilter(self.id, {'includeImported':True})

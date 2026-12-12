@@ -120,8 +120,8 @@ class PaperModelTests(unittest.TestCase):
         self.assertIsNone(paper.relevance)
         imported = Paper.from_sources(record(A), imported=True)
         imported.set_assessment({'relevant':False})
-        self.assertEqual(imported.relevance, 1)
-        self.assertEqual(imported.stored_relevance, 1)
+        self.assertEqual(imported.relevance, 0)
+        self.assertEqual(imported.stored_relevance, 0)
 
     def test_graph_updates_and_provenance_are_owned_by_the_paper(self):
         paper = Paper.from_sources(record(A))
@@ -198,6 +198,7 @@ class PaperPersistenceTests(unittest.TestCase):
         with patch.dict(os.environ, {'OPENAI_API_KEY':'test-only'}):
             self.h.import_ids(A)
             self.h.run('discover')
+            self.h.service.save_prefilter(self.h.id, {'screeningScope':'expanded'})
             task = self.h.filter()
         before = self.h.store.get_paper(self.h.id, B)
         history_paper = self.h.store.get_task(task['id'])['results'][0]['paper']
@@ -210,7 +211,7 @@ class PaperPersistenceTests(unittest.TestCase):
         self.assertEqual(restored['papers'][B].relevance, before.relevance)
         service.delete_history(task['id'])
         self.assertIsNone(service.store.get_paper(self.h.id, B).assessment)
-        self.assertEqual(service.store.get_paper(self.h.id, A).relevance, 1)
+        self.assertIsNone(service.store.get_paper(self.h.id, A).relevance)
 
     def test_model_and_plain_dict_exports_have_identical_content_and_order(self):
         first = Paper.from_sources(record(A, references=[B]), imported=True)

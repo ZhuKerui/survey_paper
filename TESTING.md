@@ -1,8 +1,66 @@
-# Paper Atlas v2 · 验收记录
+# Paper Atlas v3 · 验收记录
 
 本文件记录当前实际执行的验收结果。文档拆分前的完整记录见[验收与迁移历史](docs/testing-history.md)，仅适用于记录当时的版本；历史临时产物不保证仍可访问。
 
 使用说明见[文档目录](docs/README.md)，现行验证命令与数据隔离方式见[开发与测试](docs/development.md)。
+
+## 2026-12-12 · 系统文献回顾与导出合并页面
+
+使用项目 Python 3.12.13、临时目录中的 Node.js 22.24.0 和 Playwright Chromium。Python 复用 `tests_v2/support.py` 的模拟服务，浏览器使用 `tests_v2/preview_server.py` 启动独立实例。所有任务使用临时数据库、临时导出目录和模拟上游、PDF 及 Codex 响应，未访问用户实例或调用付费服务。
+
+```bash
+export PATH=/tmp/paper-atlas-prefilter-scope.fAkWSt/node-runtime/node_modules/node/bin:$PATH
+out=/tmp/paper-atlas-review.hnVGal
+pw=/tmp/paper-atlas-import-progress.t23xPU/browser-tools/package
+TMPDIR=/dev/shm .venv/bin/python -m unittest tests_v2.test_selection tests_v2.test_inspection tests_v2.test_extraction -q
+TMPDIR=/dev/shm .venv/bin/python -m unittest tests_v2.test_review_export -v
+TMPDIR=/dev/shm uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v
+node --check static_v2/app.js
+node --check static_v2/graph.js
+node --check tests_v2/test_browser.cjs
+node tests_v2/test_frontend.cjs
+node tests_v2/test_theme.cjs
+node tests_v2/test_graph.cjs
+TMPDIR=/dev/shm node tests_v2/test_browser.cjs --spawn "$out/browser" "$pw"
+git diff --check
+```
+
+- 查验及回顾专项 30 项、回顾打包专项 4 项、完整回归 309 项全部通过。覆盖直接回顾与查验回顾、多个完成任务、部分失败、设置或论文变化、跨工作区隔离、导出中断与最终快照复用。日志为 `$out/selected.log`、`$out/review.log` 和 `$out/python.log`。
+- 语法、前端、主题、引用图和浏览器验收通过。验证三页键盘导航、三个折叠模块、全局设置、回顾匹配提示、查验历史、刷新、深浅主题和 390px 布局。日志为 `$out/node.log`、`$out/browser.log`，截图、16 份 ZIP 和独立回顾 JSON 位于 `$out/browser/`。
+- 使用 `.venv/bin/python - "$out/browser"` 内联脚本校验全部 ZIP 的清单和引用边。匹配的 `seeds-only.zip` 与 `graph-inspected.zip` 各包含一份回顾汇总，后者与单独下载的 17 篇论文 JSON 逐字节相同，其他 14 份 ZIP 没有附加回顾。72 个本地文档链接与锚点及补丁空白检查通过。文件校验结果为 `$out/files.log`。
+
+## 2026-12-12 · v3 待筛选范围、具名评分和导出与回顾名单
+
+本次使用 Python 3.12.13、Node.js 22.24.0 和 Playwright Chromium。Python 使用 `tests_v2/support.py` 中的模拟客户端与临时工作区，浏览器由 `tests_v2/preview_server.py` 启动隔离实例。任务使用临时 SQLite、导出目录、模拟论文查询与 AI、PDF、Codex 响应。没有连接日常使用的实例或真实上游服务，没有删除或迁移用户数据。
+
+```bash
+export PATH=/tmp/paper-atlas-prefilter-scope.fAkWSt/node-runtime/node_modules/node/bin:$PATH
+out=/tmp/paper-atlas-v3.1RIY9n
+pw=/tmp/paper-atlas-import-progress.t23xPU/browser-tools/package
+TMPDIR=/dev/shm .venv/bin/python -m unittest tests_v2.test_selection -v
+TMPDIR=/dev/shm uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v
+node --check static_v2/app.js
+node --check static_v2/graph.js
+node --check tests_v2/test_browser.cjs
+node tests_v2/test_frontend.cjs
+node tests_v2/test_theme.cjs
+node tests_v2/test_graph.cjs
+TMPDIR=/dev/shm node tests_v2/test_browser.cjs --spawn "$out/browser" "$pw"
+git diff --check
+```
+
+- 范围专项 6 项、完整回归 305 项全部通过。覆盖两种待筛选范围和去重、无筛选、规则及 AI 名单、强制包含、严格阈值、同名任务、继续早期任务、跨工作区拒绝、冻结后删除评分历史、补图及回顾。完整日志为 `$out/python.log`。
+- 前端、主题、图逻辑和三项语法检查全部通过，日志为 `$out/node.log`。
+- 浏览器验收通过，覆盖两组折叠模块和键盘切换、必填题目、切换同名任务、工作区恢复、规则查验、直接回顾及复用快照、深浅主题和 390px 窄屏。日志为 `$out/browser.log`，截图、16 份 ZIP 和抽取 JSON 位于 `$out/browser/`。
+- 另用 `.venv/bin/python - "$out/browser"` 内联脚本检查全部 ZIP、抽取 JSON 和 73 个本地文档链接及锚点。三份清单的顺序一致，引用边两端都在名单中。强制纳入的导入论文保留 100%、0% 和未评分空值，关联回顾与 ZIP 的 17 篇论文顺序、评分、筛选题目和任务 ID 一致。结果为 `$out/files.log`。补丁空白检查通过。
+
+## 2026-12-12 · 预筛选的发现范围
+
+- `uv run --cache-dir .uv-cache python -m unittest discover -s . -p 'test_*.py' -v` 的 299 项通过。新增用例覆盖来源与引用方向的交集、组外验证和保存、AI 名单、续跑冻结范围、查验和直接导出。使用 `Harness`、模拟 API、临时数据库与导出目录。日志位于 `/tmp/paper-atlas-prefilter-scope.fAkWSt/python.log`。
+- 使用临时目录中的 Node.js 22.24.0 运行 `node tests_v2/test_frontend.cjs`、`node tests_v2/test_theme.cjs`、`node tests_v2/test_graph.cjs`、`node --check static_v2/app.js`、`node --check static_v2/graph.js` 和 `node --check tests_v2/test_browser.cjs`，均通过。日志位于 `/tmp/paper-atlas-prefilter-scope.fAkWSt/frontend.log`。
+- `node tests_v2/test_browser.cjs --spawn /tmp/paper-atlas-prefilter-scope.fAkWSt/browser /tmp/paper-atlas-import-progress.t23xPU/browser-tools/package` 通过。覆盖预筛选直接应用来源及方向、即时排除原因、刷新恢复和实际 AI 候选。使用 `preview_server.py` 模拟 API、临时数据库与导出目录。截图、16 份 ZIP 和抽取 JSON 位于指定输出目录，日志位于 `/tmp/paper-atlas-prefilter-scope.fAkWSt/browser.log`。
+- 通过 `node -`、Playwright 和 `tests_v2/preview_server.py` 检查 390px 深浅主题，确认键盘选择更新草稿、页面无横向溢出与脚本错误。使用模拟服务和临时工作区，日志位于 `/tmp/paper-atlas-prefilter-scope.fAkWSt/scope-themes.log`，截图位于同目录下的 `browser/`。
+- `git diff --check` 通过。
 
 ## 2026-12-08 · Linux 系统文献回顾的 Codex 沙箱
 

@@ -1,25 +1,90 @@
 """Normalize metadata and relevance criteria for current and legacy tasks."""
 from datetime import date
+import hashlib
+import json
 import re
+
+DISCOVERY_SCOPE_KEYS = ('sourceId', 'direction')
+PREFILTER_SCOPE_KEYS = ('screeningScope', 'includeImported', *DISCOVERY_SCOPE_KEYS)
+
+
+def selection_filters(params):
+    """Normalize list settings shared by graph preparation and direct extraction."""
+    level = params.get('filterLevel', 'none')
+    if level not in ('none', 'prefilter', 'ai'):
+        raise ValueError('筛选程度必须是无筛选、通过预筛选或通过 AI 筛选。')
+    result = {'filterLevel':level}
+    for key, label in (('forceIncludeImported', '强制包含完整导入论文'), ('includeDiscovered', '包含引用发现论文')):
+        value = params.get(key, False)
+        if type(value) is not bool:
+            raise ValueError(f'{label}必须是布尔值。')
+        result[key] = value
+    if level == 'ai':
+        task_id = params.get('filterTaskId')
+        if not isinstance(task_id, str) or not task_id:
+            raise ValueError('请选择 AI 筛选标题。')
+        result.update(filterTaskId=task_id, relevanceThreshold=relevance_threshold(params))
+    return result
+
+
+def selection_key(params, papers):
+    """Identify a review by effective global options and its final, unordered paper set."""
+    if 'filterLevel' not in params:
+        return None
+    settings = selection_filters(params)
+    level = settings['filterLevel']
+    if level == 'prefilter':
+        criteria = prefilter_filters(params)
+        groups = []
+        for group in prefilter_groups(criteria):
+            values = {key:group[key] for key in prefilter_filters({})}
+            values['venues'] = sorted(values['venues'])
+            groups.append(values)
+        settings.update(screeningScope=criteria.get('screeningScope', 'imported'),
+                        sourceId=criteria.get('sourceId', ''), direction=criteria.get('direction', 'all'),
+                        groups=groups)
+    elif level == 'ai':
+        settings['relevanceThreshold'] = float(settings['relevanceThreshold'])
+    # Graph pagination/refresh, display order and extraction instructions do not define the scope.
+    settings['papers'] = sorted((p['paperId'], p.get('relevance') if level == 'ai' else None)
+                                 for p in papers)
+    encoded = json.dumps(settings, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def export_filters(params):
     """Validate and normalize export criteria, including defaults for old tasks."""
+    return {'relevanceThreshold':relevance_threshold(params), **prefilter_filters(params)}
+
+
+def relevance_threshold(params):
     threshold = params.get('relevanceThreshold', 0)
     if type(threshold) not in (int, float) or not 0 <= threshold <= 1:
         raise ValueError('relevance threshold 必须是 0–1 之间的有限数值。')
-    return {'relevanceThreshold':threshold, **prefilter_filters(params)}
+    return threshold
 
 
 def prefilter_filters(params):
-    """Metadata-only criteria shared by prefiltering, AI candidate selection and export."""
+    """Normalize the global scope and metadata groups, preserving legacy shapes."""
     if not isinstance(params, dict):
         raise ValueError('预筛选条件必须是对象。')
     scope = {}
+    if 'screeningScope' in params:
+        if params['screeningScope'] not in ('imported', 'expanded') or 'includeImported' in params:
+            raise ValueError('请选择仅导入论文或导入论文与引用发现论文。')
+        scope['screeningScope'] = params['screeningScope']
     if 'includeImported' in params:
         if type(params['includeImported']) is not bool:
             raise ValueError('包括导入 paper 必须是布尔值。')
         scope['includeImported'] = params['includeImported']
+    if 'sourceId' in params:
+        if not isinstance(params['sourceId'], str):
+            raise ValueError('筛选来源必须是已导入论文的 ID，或留空表示全部。')
+        scope['sourceId'] = params['sourceId']
+    if 'direction' in params:
+        if params['direction'] not in ('all', 'references', 'citations'):
+            raise ValueError('无效的筛选方向。')
+        scope['direction'] = params['direction']
     if 'groups' in params:
         groups = params['groups']
         if not isinstance(groups, list) or not groups:
@@ -27,7 +92,7 @@ def prefilter_filters(params):
         result = []
         for index, group in enumerate(groups, 1):
             try:
-                if not isinstance(group, dict) or 'groups' in group or 'includeImported' in group:
+                if not isinstance(group, dict) or any(key in group for key in ('groups', *PREFILTER_SCOPE_KEYS)):
                     raise ValueError('条件组必须是对象，且不能嵌套条件组或包含全局选项。')
                 result.append(prefilter_filters(group))
             except ValueError as exc:
